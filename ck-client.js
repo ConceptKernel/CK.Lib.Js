@@ -5,39 +5,32 @@
  * under ./vendor/ (no runtime CDN fetch; air-gapped / supply-chain closed, v1.4.2).
  *
  * Usage:
- *   <script type="module" src="/cklib/ck-client.js"></script>
- *   <script type="module">
- *     const ck = new CKClient({ kernel: 'TechGames' });   // no '.' — see the constructor guard below
+ *     const ck = new CKClient({ kernel: 'demo', tokenProvider: async () => myCurrentToken() });
  *     await ck.connect();
- *     // subscribed to the long-form result + event subjects (door §4: the closed grammar)
+ *     const reply = await ck.dispatch('affordances', 'ckp://Kernel#demo', {});
  *
- *     ck.send({ action: 'ping' });               // → input.TechGames.Cymatics  (short-form publish)
- *     await ck.login(username, password);         // Keycloak JWT upgrade → RECONNECTS with JWT
- *     ck.logout();                                // back to anonymous (reconnects)
+ *     ck.on('result',    msg => ...);   // { subject, headers, data, traceId }
+ *     ck.on('event',     msg => ...);   // data is decoded (JSON or MsgPack)
+ *     ck.on('broadcast', msg => ...);   // subjects from extraSubjects
+ *     ck.on('status',    state => ...); // { connection, auth }; never a credential
+ *     ck.on('error',     err => ...);   // refusals of the broker, failed reconnects, per-kernel errors
  *
- *     ck.on('result',    msg => ...);  // { subject, headers, data, traceId }
- *     ck.on('event',     msg => ...);  // codec-transparent: data is decoded (JSON or MsgPack)
- *     ck.on('broadcast', msg => ...);  // non-kernel-derived subjects from extraSubjects:
- *     ck.on('status',    state => ...);// { connection, auth }
- *     ck.on('error',     err => ...);  // per-kernel errors on event.kernel.<K>.error
- *   </script>
- *
- * Constructor options (v1.3.0+):
- *   kernel            — kernel name (enables auto-subscribe to result/event)
- *   wssEndpoint       — NATS WSS URL
- *   realm, clientId   — Keycloak realm + client_id (no hardcoded defaults — set all explicitly)
- *   subscribe         — ['event','result'] (default). Set ['event'] for broadcast-only roles.
- *   extraSubjects     — ['broadcast.<project>.<channel>', ...] — emits on 'broadcast' channel
- *   topicDefs         — caller-supplied topic list (advanced; overrides kernel-derived)
- *   dictVersion       — current local dictionary version (default 0)
+ * Constructor options: the set KNOWN_OPTIONS below; anything else throws.
+ *   kernel                 required; selects every subject this client touches
+ *   tokenProvider          required to connect; returns the CURRENT token, asked on every (re)connect
+ *   wssEndpoint            the door's /wss; derived from the page's origin in a browser
+ *   gov                    the kernel that answers governed verbs; the own kernel when left out
+ *   subscribe              ['event', 'result'] when left out
+ *   extraSubjects          further subjects, delivered on 'broadcast'
+ *   dispatchTimeout        ms to wait for a reply
+ *   maxReconnectAttempts, reconnectDelay   how often a lost line is dialled again, and the ms before the first
+ *                          try; each further wait is twice as long, up to 10 s (10 tries last 75 s)
  *
  * Design:
- *   - NATS-only data plane. No REST API surface. Auth bootstrap uses Keycloak HTTP only.
+ *   - NATS-only data plane. No REST API surface, no HTTP call at all.
+ *   - The app owns the token (#14). This client holds no password and no refresh token.
  *   - Control attributes in NATS headers; body is pure application data.
- *   - Codec transparent: msg.data is always decoded (JSON v1.2 / MsgPack v1.3); codec on msg.headers.
- *   - Per-subject dedup via Ck-Seq header (graceful: no header → no dedup).
- *   - Dual-subscribe v1.3: receives both short-form (input.<K>) and long-form (input.kernel.<K>.action.<verb>).
- *   - Reconnect on auth upgrade (login/logout/token refresh) for consistent permission ACLs.
+ *   - Per-subject dedup via Ck-Seq header (no header → no dedup).
  */
 
 import { connect, JSONCodec, headers } from "./vendor/nats.ws.js";
@@ -67,9 +60,8 @@ function slugKernel(name) {
 }
 
 const KNOWN_OPTIONS = new Set([
-    'kernel', 'gov', 'wssEndpoint', 'authenticator', 'tokenProvider', 'authEndpoint',
-    'realm', 'clientId', 'maxReconnectAttempts', 'reconnectDelay', 'subscribe',
-    'extraSubjects', 'dispatchTimeout',
+    'kernel', 'gov', 'wssEndpoint', 'tokenProvider', 'maxReconnectAttempts', 'reconnectDelay',
+    'subscribe', 'extraSubjects', 'dispatchTimeout',
 ]);
 
 class CKClient {
@@ -107,21 +99,15 @@ class CKClient {
         }
 
         // Endpoints derive from the page origin (same-origin /wss behind Envoy) when a browser
-        // location exists; otherwise they MUST be passed explicitly (guarded at connect/login). No
+        // location exists; otherwise they MUST be passed explicitly (guarded at connect). No
         // hardcoded deployment default — a no-config client must never auto-target a fixed host.
         const _loc = (typeof globalThis !== 'undefined' && globalThis.location && globalThis.location.host)
             ? globalThis.location : null;
         this.config = {
             wssEndpoint: config.wssEndpoint || (_loc ? `wss://${_loc.host}/wss` : null),
-            authenticator: config.authenticator || null,
-            tokenProvider: config.tokenProvider || null,   // #14 Mode A — app-owned token, forwarded
-            authEndpoint: config.authEndpoint || (_loc ? `${_loc.protocol}//${_loc.host}` : null),
-            realm: config.realm || null,
-            // v1.6.1 (R0.5): no defaulted clientId — the old default was the realm's wide-open
-            // client. login() requires it explicitly.
-            clientId: config.clientId || null,
-            maxReconnectAttempts: config.maxReconnectAttempts || 10,
-            reconnectDelay: config.reconnectDelay || 1000,
+            tokenProvider: config.tokenProvider || null,   // #14 — the app owns the token
+            maxReconnectAttempts: config.maxReconnectAttempts ?? 10,
+            reconnectDelay: config.reconnectDelay ?? 1000,
         };
 
         // Channels to auto-subscribe (v1.3 — default preserves v1.2 behavior)
@@ -147,7 +133,10 @@ class CKClient {
         this._subs = [];
         this._clientId = this._id();
         this.connection = 'disconnected';
-        this.auth = { anonymous: true, userId: null, token: null, refreshToken: null };
+        this.auth = { anonymous: true, userId: null, token: null };
+        this._line = 0;              // counts connect() and disconnect(); a dial that is no longer the latest gives way
+        this._redialing = null;      // a promise while a lost line is being dialled again
+        this._connecting = null;     // a promise while connect() dials
 
         this._handlers = {
             result: [], event: [], status: [], error: [], broadcast: [], late: [],
@@ -177,80 +166,37 @@ class CKClient {
 
     // ── Public API ───────────────────────────────────────────────────────
 
-    /** Connect to NATS, provision anonymous identity, auto-subscribe per channels + extraSubjects. */
+    /** Connect with the app's token and subscribe. Without a token nothing is sent: every CK door
+     *  requires a verified bearer (CK-DOOR §2), so that is an error here, not a tier to fall back to.
+     *  One client has one line: connected already ⇒ true, being connected ⇒ that same dial. A second line
+     *  delivered every event twice, and nothing closed the first. For a new token: disconnect(), connect(). */
     async connect() {
         if (!this.config.wssEndpoint) throw new Error("CKClient: `wssEndpoint` is required (no browser location to derive `wss://<host>/wss`) — pass it explicitly.");
+        if (typeof this.config.tokenProvider !== 'function') throw new Error("CKClient: `tokenProvider` is required to connect — every CK door requires a verified bearer. Pass a function that returns the current token.");
+        if (this.nc && this.connection === 'connected') return true;
+        if (this._connecting) return this._connecting;
+        this._redialing = null;                        // the app says now: the redial and its wait give way
+        const line = ++this._line;
         this._setConnection('connecting');
-        try {
-            this._setAnonymous();
-            this.nc = await this._openConnection();
-            this._watchConnection();
-            this._setConnection('connected');
-            // v1.6.1 (R0.9, charter §4): there is NO anonymous tier. A door that admits an
-            // unverified connection is NON-CONFORMANT (CK-DOOR v1.6.1 §2/§3) — say so at once
-            // instead of proceeding to measure grants that mean nothing. No flag, no opt-out.
-            if (this.auth.anonymous) {
-                try { await this.nc?.close?.(); } catch {}
-                this._setConnection('disconnected');
-                throw new Error(
-                    'CKClient.connect: admitted WITHOUT a verified identity — this door is ' +
-                    'non-conformant (every CK door requires a verified bearer). Pass a tokenProvider; ' +
-                    'if one was passed, the bearer was not verified and this is a door defect.');
-            }
-            this._subscribeAll();
-            return true;
-        } catch (e) {
-            this._setConnection('error', e);
+        const dialing = this._open(line).then(() => true, (e) => {
+            if (line === this._line) this._setConnection('error', e);
             throw e;
-        }
-    }
-
-    /**
-     * Send data to this kernel. Publishes on short-form input.<K> for backwards compat;
-     * if data.action is present, also publishes on long-form input.kernel.<K>.action.<verb>.
-     * Returns the generated traceId.
-     */
-    /** Keycloak login → upgrade anonymous to authenticated → RECONNECT with JWT (v1.3 locked). */
-    async login(username, password) {
-        if (!this.config.authEndpoint || !this.config.realm || !this.config.clientId) throw new Error("CKClient.login: `authEndpoint`, `realm` and `clientId` are required — pass them explicitly (no hardcoded default).");
-        const url = `${this.config.authEndpoint}/realms/${this.config.realm}/protocol/openid-connect/token`;
-        const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({ grant_type: 'password', client_id: this.config.clientId, username, password }),
-        });
-        if (!res.ok) throw new Error(`Auth failed: ${res.status}`);
-        const d = await res.json();
-        const jwt = this._parseJwt(d.access_token);
-        this.auth = {
-            anonymous: false,
-            userId: jwt?.preferred_username || jwt?.sub || username,
-            token: d.access_token,
-            refreshToken: d.refresh_token,
-            expiresAt: new Date(Date.now() + d.expires_in * 1000),
-            claims: jwt,
-        };
-        if (this.nc) await this._reconnectWithCurrentAuth();
-        this._emitStatus();
-        return this.auth.userId;
-    }
-
-    /** Downgrade back to anonymous and reconnect (drops authenticated permissions). */
-    async logout() {
-        this._setAnonymous();
-        if (this.nc) await this._reconnectWithCurrentAuth();
-        this._emitStatus();
+        }).finally(() => { if (this._connecting === dialing) this._connecting = null; });
+        return this._connecting = dialing;
     }
 
     /** Disconnect from NATS. */
     async disconnect() {
+        const line = ++this._line;                     // also stops a redial
+        this._connecting = null;
+        const nc = this.nc;
+        this.nc = null;
         for (const s of this._subs) { try { s.unsubscribe(); } catch (e) {} }
         this._subs = [];
-        for (const [, p] of this._pending) clearTimeout(p.timer);
-        this._pending.clear();
+        this._failPending('the connection was closed');
         this._scopeListeners.clear();
-        if (this.nc) { await this.nc.drain(); this.nc = null; }
-        this._setConnection('disconnected');
+        if (nc) await nc.drain();
+        if (line === this._line) this._setConnection('disconnected');
     }
 
     /** Subscribe to events: 'result', 'event', 'status', 'error', 'broadcast'. */
@@ -267,8 +213,11 @@ class CKClient {
      * pgCK and await the typed reply. Identity is the verified JWT the connection already carries — the
      */
     async dispatch(verb, kernelUrn, payload = {}, opts = {}) {
-        if (!this.nc) throw new Error('Not connected');
-        await this._maybeRefreshToken();
+        const timeout = opts.timeout || this._dispatchTimeout;
+        if (this._redialing) {
+            let t; await Promise.race([this._redialing, new Promise((r) => { t = setTimeout(r, timeout); })]); clearTimeout(t);
+        }
+        if (!this.nc) throw new Error(`dispatch('${verb}'): not connected, the call was not sent`);
         const traceId = this._traceId();
         const h = this._headers(traceId);
         h.set('Ck-Verb', String(verb));
@@ -292,12 +241,9 @@ class CKClient {
         const body = { action: verb, ...payload };
 
         return new Promise((resolve, reject) => {
-            const timeout = opts.timeout || this._dispatchTimeout;
             const timer = setTimeout(() => {
                 this._pending.delete(traceId);
-                // R6.4: remember the timeout so the late answer is recognizable when it lands.
-                this._expired.set(traceId, { verb, at: Date.now() });
-                if (this._expired.size > 64) this._expired.delete(this._expired.keys().next().value);
+                this._expire(traceId, verb);
                 reject(new Error(`dispatch('${verb}') timed out after ${timeout}ms`));
             }, timeout);
             // v1.5.9 (#19): store subject+verb so a broker permission violation on this subject can
@@ -309,6 +255,23 @@ class CKClient {
                 clearTimeout(timer); this._pending.delete(traceId); reject(e);
             }
         });
+    }
+
+    /** R6.4: remember a call that was given up, so the late answer is recognizable when it lands. */
+    _expire(traceId, verb) {
+        this._expired.set(traceId, { verb, at: Date.now() });
+        if (this._expired.size > 64) this._expired.delete(this._expired.keys().next().value);
+    }
+
+    /** The line is gone: whoever still waits for a reply learns it now, not at the timeout. The call
+     *  was sent, so nobody here can say whether it happened. */
+    _failPending(why) {
+        for (const [traceId, p] of this._pending) {
+            clearTimeout(p.timer);
+            this._expire(traceId, p.verb);
+            p.reject(new Error(`dispatch('${p.verb}'): ${why} before the reply came; the call may have happened`));
+        }
+        this._pending.clear();
     }
 
     _resolvePending(traceId, reply, meta = null) {
@@ -352,52 +315,59 @@ class CKClient {
 
     // ── Internal ─────────────────────────────────────────────────────────
 
-    async _openConnection() {
-        // #14 Mode A — tokenProvider. The app owns the token; cklib forwards it into the CONNECT frame
-        // and re-invokes the provider on EVERY (re)connect (refresh is free — _reconnectWithCurrentAuth
-        // routes through here). cklib never mints, never manages a refresh lifecycle (refreshToken stays
-        // null — that is login()'s job, which this retires), and never VALIDATES the token. It parses
-        // the payload only to surface `sub` for the id-scoped subject — reading a claim to form
-        // addressing the broker already permits (CL-C1), not asserting identity. Precedence: an explicit
-        // `authenticator` wins; else `tokenProvider`; else whatever login()/anonymous already set.
-        if (this.config.tokenProvider && !this.config.authenticator) {
-            try {
-                const jwt = await this.config.tokenProvider();
-                if (jwt) {
-                    const claims = this._parseJwt(jwt);
-                    this.auth = { anonymous: false, userId: claims?.preferred_username || claims?.sub || null,
-                                  token: jwt, refreshToken: null, claims };
-                } else {
-                    this.auth = { anonymous: true, userId: null, token: null, refreshToken: null };
-                }
-            } catch (e) {
-                // Provider failed → stay anonymous and surface it; never throw (honest degrade, and the
-                // substrate refuses a bad/absent token at admission anyway).
-                this._emit('error', { kind: 'error', scope: 'tokenProvider', error: String(e?.message || e) });
-                this.auth = { anonymous: true, userId: null, token: null, refreshToken: null };
-            }
-        }
-        const connectOpts = {
-            servers: this.config.wssEndpoint,
-            maxReconnectAttempts: this.config.maxReconnectAttempts,
-            reconnectTimeWait: this.config.reconnectDelay,
-            name: `cklib;client=${this._clientId}`,
-        };
-        if (this.config.authenticator) connectOpts.authenticator = this.config.authenticator;
-        if (this.auth.token) connectOpts.token = this.auth.token;
-        return nats.connect(connectOpts);
-    }
-
-    async _reconnectWithCurrentAuth() {
-        for (const s of this._subs) { try { s.unsubscribe(); } catch (e) {} }
-        this._subs = [];
-        try { await this.nc.drain(); } catch (e) {}
-        this.nc = null;
-        this._setConnection('connecting');
-        this.nc = await this._openConnection();
+    /** One dial: ask the app for its CURRENT token, show it, subscribe. The payload is parsed only for
+     *  `sub`, which forms the subject the broker already permits; the door is what verifies it. NATS's
+     *  own reconnect is off: it shows the token of the first connect again, which after an expiry is
+     *  the one thing that cannot work. */
+    async _open(line) {
+        const token = await this.config.tokenProvider();
+        if (!token) throw new Error('CKClient: the tokenProvider returned no token');
+        const nc = await nats.connect({ servers: this.config.wssEndpoint, reconnect: false, name: `cklib;client=${this._clientId}`, token });
+        if (line !== this._line) { await nc.close(); throw new Error('CKClient: disconnected while connecting'); }
+        const claims = this._parseJwt(token);
+        this.auth = { anonymous: false, userId: claims?.preferred_username || claims?.sub || null, token, claims };
+        this.nc = nc;
         this._watchConnection();
         this._setConnection('connected');
         this._subscribeAll();
+    }
+
+    /** Ms before try n. A door can refuse for a while and then be right again: after a laptop slept, the
+     *  clock of a door in Docker was behind for 21 to 43 s (2026-12-30), and a token made now is refused
+     *  as one from the future. The broker gives no reason, so every refusal is waited out the same way. */
+    _redialDelay(n) {
+        const first = this.config.reconnectDelay;
+        return Math.min(first * 2 ** (n - 1), Math.max(first, 10_000));
+    }
+
+    /** The line was lost and nobody asked for it: dial again, with a token asked for anew each time.
+     *  Tries made while the computer slept do not count. It wakes for seconds about every 15 minutes, the wait
+     *  that ran out meanwhile ends at once, and the door may still be behind: ten of those are one night
+     *  (2026-12-30). Two minutes over is a sleep; a hidden browser tab stretches a wait to one minute only. */
+    _redial(cause) {
+        const line = this._line, max = this.config.maxReconnectAttempts;
+        this.nc = null;
+        this._subs = [];
+        this._failPending('the line was lost');
+        this._setConnection('disconnected', cause ?? null);
+        this._setConnection('connecting');
+        const dialing = (async () => {
+            for (let n = 1, last = Date.now(); max === -1 || n <= max; n++) {
+                const wait = this._redialDelay(n);
+                await new Promise((r) => setTimeout(r, wait));
+                if (line !== this._line) return;
+                if (Date.now() - last > wait + 120_000) n = 1;
+                last = Date.now();
+                try { return await this._open(line); }
+                catch (e) {
+                    if (line !== this._line) return;
+                    this._emit('error', { kind: 'error', scope: 'reconnect', attempt: n, error: String(e?.message || e) });
+                }
+            }
+            this._setConnection('disconnected');
+            this._emit('error', { kind: 'error', scope: 'reconnect', error: `the line was lost and did not come back in ${max} attempts` });
+        })().finally(() => { if (this._redialing === dialing) this._redialing = null; });
+        this._redialing = dialing;
     }
 
     _subscribeAll() {
@@ -481,7 +451,7 @@ class CKClient {
                     if (eventName === 'result' && traceId && this._expired.has(traceId)) {
                         const ex = this._expired.get(traceId); this._expired.delete(traceId);
                         this._emit('late', { subject: msg.subject, data, traceId, verb: ex.verb, by, seq,
-                                             note: 'reply arrived after its dispatch timed out — query-then-decide is now a signal' });
+                                             note: 'reply arrived after its dispatch was given up — query-then-decide is now a signal' });
                     }
                     if (eventName === 'result' || eventName === 'event') {
                         for (const fn of this._scopeListeners) { try { fn(data); } catch (e) {} }
@@ -608,68 +578,7 @@ class CKClient {
         h.set('X-Kernel-ID', this._clientId);
         h.set('X-User-ID', this.auth.userId || 'anonymous');
         h.set('X-Anonymous', String(this.auth.anonymous));
-        if (this.auth.token) h.set('Authorization', `Bearer ${this.auth.token}`);
         return h;
-    }
-
-    async _maybeRefreshToken() {
-        if (!this.auth.refreshToken || !this.auth.expiresAt) return;
-        if (Date.now() + 30000 < this.auth.expiresAt.getTime()) return;
-        // D3 (v1.5.13): a dead auth endpoint is not retried unbounded. Consecutive failures back
-        // off (30s→60s→120s→300s cap); after 5 the loop is TERMINAL — anonymous fallback (v1.3
-        // rule) and ONE status emission carrying refreshExhausted. Re-auth is the app's move.
-        if (this._refreshExhausted) return;
-        if (this._refreshNextAttempt && Date.now() < this._refreshNextAttempt) return;
-        try {
-            const url = `${this.config.authEndpoint}/realms/${this.config.realm}/protocol/openid-connect/token`;
-            const res = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                    grant_type: 'refresh_token',
-                    client_id: this.config.clientId,
-                    refresh_token: this.auth.refreshToken,
-                }),
-            });
-            if (!res.ok) {
-                // Refresh failed — fall back to anonymous + reconnect (v1.3 locked)
-                this._setAnonymous();
-                if (this.nc) await this._reconnectWithCurrentAuth();
-                this._emitStatus();
-                return;
-            }
-            const d = await res.json();
-            this.auth.token = d.access_token;
-            this.auth.expiresAt = new Date(Date.now() + d.expires_in * 1000);
-            if (d.refresh_token) this.auth.refreshToken = d.refresh_token;
-            this.auth.claims = this._parseJwt(d.access_token);
-            this._refreshFailures = 0; this._refreshNextAttempt = 0;      // D3: success resets
-            // v1.3 locked: reconnect on token refresh to refresh server-side permissions
-            if (this.nc) await this._reconnectWithCurrentAuth();
-            this._emitStatus();
-        } catch (e) {
-            this._refreshFailed();
-            console.warn('[CKClient] Token refresh failed:', e.message);
-        }
-    }
-
-    // D3 (v1.5.13): consecutive-failure accounting for _maybeRefreshToken's network-failure path.
-    // (An auth-server refusal — !res.ok — already self-terminates via the anonymous fallback.)
-    _refreshFailed() {
-        this._refreshFailures = (this._refreshFailures || 0) + 1;
-        const backoff = [30000, 60000, 120000, 300000];
-        this._refreshNextAttempt = Date.now() + backoff[Math.min(this._refreshFailures - 1, backoff.length - 1)];
-        if (this._refreshFailures >= 5) {
-            this._refreshExhausted = true;
-            this._setAnonymous();
-            if (this.nc) this._reconnectWithCurrentAuth().catch(() => {});
-            this._refreshExhaustedPending = true;                          // one-shot, consumed by _emitStatus
-            this._emitStatus();
-        }
-    }
-
-    _setAnonymous() {
-        this.auth = { anonymous: true, userId: `anon_${this._id()}`, token: null, refreshToken: null };
     }
 
     _setConnection(status, error = null) {
@@ -678,15 +587,10 @@ class CKClient {
     }
 
     _watchConnection() {
-        if (!this.nc) return;
-        this.nc.closed().then(e => { if (e) console.error('[CKClient] closed:', e); this._setConnection('disconnected'); });
+        const nc = this.nc;
+        nc.closed().then((e) => { if (this.nc === nc) this._redial(e); });
         (async () => {
-            for await (const s of this.nc.status()) {
-                if (s.type === 'reconnecting') this._setConnection('connecting');
-                else if (s.type === 'reconnect') this._setConnection('connected');
-                else if (s.type === 'disconnect') this._setConnection('disconnected');
-                else if (String(s.type).toLowerCase().includes('error') || s?.data?.permissionContext) this._onProtocolError(s);
-            }
+            for await (const s of nc.status()) if (String(s.type).toLowerCase().includes('error')) this._onProtocolError(s);
         })();
     }
 
@@ -696,18 +600,14 @@ class CKClient {
      *  calls (affordances, snapshot) each waited out the full timeout before their existing try/catch
      *  could degrade — minutes of silence over a refusal known immediately. That is
      *  `sym-reports-not-refuses` in our own client. Once a publish is refused the reply can never
-     *  come, so rejecting now is strictly correct, never premature. */
+     *  come, so rejecting now is strictly correct, never premature.
+     *  #20: the refused subject is `s.permissionContext`, at the TOP level; `s.data` is only the error
+     *  code. It was looked for inside `data`, so no refusal ever matched and (2) never happened. */
     _onProtocolError(s) {
-        const d = s?.data;
-        const pc = (d && d.permissionContext) || null;
-        let op = pc?.operation, subject = pc?.subject;
-        const msg = (d && d.message) || (typeof d === 'string' ? d : '') || String(d ?? s?.type ?? 'protocol error');
-        if (!subject) {
-            const m = /to\s+"?([^"\s]+)"?/i.exec(msg);
-            if (m) { subject = m[1]; op = /sub/i.test(msg) ? 'sub' : 'pub'; }
-        }
+        const { operation: op, subject } = s?.permissionContext ?? {};
+        const msg = String(s?.data ?? s?.type ?? 'protocol error');
         // (1) Always surface — a refusal is never silent.
-        if (subject && (op === 'subscription' || /sub/i.test(String(op || '')))) {
+        if (subject && op === 'subscription') {
             const h = this._subjectHealth.get(subject);
             this._subjectHealth.set(subject, { scope: h?.scope ?? 'unknown', state: 'refused' });
         }
@@ -717,7 +617,10 @@ class CKClient {
             for (const [tid, p] of this._pending) {
                 if (p.subject === subject) {
                     clearTimeout(p.timer); this._pending.delete(tid);
-                    p.reject(new Error(`dispatch('${p.verb}') refused by broker: ${msg}`));
+                    // The broker's own code and context, as data. NOT `refused`: that is a verdict of the
+                    // door's gate, and the gate never heard this call.
+                    p.reject(Object.assign(new Error(`dispatch('${p.verb}') refused by broker: ${msg}`),
+                        { code: s.data, permissionContext: s.permissionContext }));
                 }
             }
         }
@@ -733,11 +636,10 @@ class CKClient {
         const a = this.auth || {};
         // D4 (v1.5.13): tier is derived (never caller-supplied) and a CHANGE of tier is loud —
         // the same event carries tierChanged:{from,to}, because every write after a downgrade
-        // attributes differently. refreshExhausted rides exactly one event (D3's give-up).
+        // attributes differently.
         // The allowlist rule stands: no spread, no credential, ever.
         const tier = (!a.anonymous && a.token) ? 'verified' : 'anonymous';
         const auth = { anonymous: !!a.anonymous, userId: a.userId ?? null, exp: a.claims?.exp ?? null, hasToken: !!a.token, tier };
-        if (this._refreshExhaustedPending) { auth.refreshExhausted = true; this._refreshExhaustedPending = false; }
         const evt = { connection: this.connection, auth, error };
         if (this._lastTier && this._lastTier !== tier) evt.tierChanged = { from: this._lastTier, to: tier };
         this._lastTier = tier;
@@ -760,7 +662,7 @@ class CKClient {
 if (typeof window !== 'undefined') window.CKClient = CKClient;
 // Self-identifying: the door serves ck-client.js separately, so a consumer may hold this file
 // without ck.js. Pinned equal to ck.js VERSION and package.json by the smoke suite.
-const VERSION = '1.6.6';
+const VERSION = '1.7.0';
 
 export { CKClient, VERSION, msgpackEncode, msgpackDecode };
 export default CKClient;

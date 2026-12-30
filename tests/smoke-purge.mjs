@@ -26,6 +26,39 @@ ok('no dispatchMode in the client', !/dispatchMode/.test(client));
   try { new CKClient({ kernel: 'k', wssEndpoint: 'wss://x/wss', dispatchMode: 'v3.8' }); } catch (e) { threw = e; }
   ok('unknown option throws, naming it', !!threw && /dispatchMode/.test(String(threw?.message)));
 }
+console.log("R0.4 — activate's own options are not the transport's");
+// The REAL CKClient constructor runs here, with only the network stubbed. Every other suite injects
+// `transport`, so nothing noticed that strict options refused what activate itself documents.
+{
+  const { CK } = await import('../ck.js');
+  const real = { connect: CKClient.prototype.connect, dispatch: CKClient.prototype.dispatch };
+  let verbs = [], answer = async () => ({ ok: true });
+  CKClient.prototype.connect = async function () {};
+  CKClient.prototype.dispatch = function (verb) { verbs.push(verb); return answer(verb); };
+  const activate = async (opts) => {
+    verbs = [];
+    return CK.activate('k', { wssEndpoint: 'wss://x/wss', tokenProvider: async () => 'x', ...opts }).then((k) => ({ k }), (err) => ({ err }));
+  };
+
+  const plain = await activate({});
+  ok('CONTROL — by default activate asks for the snapshot', !plain.err && verbs.includes('instance.snapshot'));
+  const dry = await activate({ hydrate: false });
+  ok('hydrate: false is accepted and skips the snapshot', !dry.err && !verbs.includes('instance.snapshot'));
+
+  answer = () => new Promise(() => {});                                // a door that never answers
+  const t0 = Date.now(), quick = await activate({ discoveryTimeout: 20 });
+  ok('discoveryTimeout is accepted and bounds the wait', !quick.err && Date.now() - t0 < 1000);
+  answer = async () => ({ ok: true });
+  const none = await activate({ discoveryTimeout: 0 });
+  ok('discoveryTimeout: 0 asks the door nothing at all', !none.err && verbs.length === 0);
+
+  const st = (await activate({ replaceById: false, dedupBySeq: false, recentCapacity: 3 })).k?._store;
+  ok('the cache options are accepted and reach the cache', st?.replaceById === false && st.dedupBySeq === false && st.recentCapacity === 3);
+
+  const typo = await activate({ hydrat: false });
+  ok('NEGATIVE CONTROL — an unknown option still throws, named', /unknown option 'hydrat'/.test(String(typo.err?.message)));
+  Object.assign(CKClient.prototype, real);
+}
 console.log('R0.5 — no wire-meaning defaults');
 {
   let threw = null;

@@ -87,16 +87,23 @@ console.log('R6.5 — sealedAtEpoch surfaces on frames; subjects() is diagnostic
   const subs = k.subjects();
   ok('subjects() reports state per subject', subs[0].state === 'subscribed');
 }
-console.log('R4.1 — germinate: projectKind required, refusal throws verbatim');
+console.log('R4.1 — germinate: sends what the caller supplied and nothing else, refusal throws verbatim');
 {
-  const { k } = mk({ 'kernel.germinate': (p) => ({ ok: true, kernel: `urn:ckp:${p.project}/kernel`, project: p.project }) });
-  let err = null; await k.germinate({}).catch((e) => { err = e; });
-  ok('absent projectKind throws locally, named', !!err && /projectKind/.test(err.message));
+  let sent = null;
+  const { k } = mk({ 'kernel.germinate': (p) => { sent = p; return { ok: true, kernel: `urn:ckp:${p.project}/kernel`, project: p.project }; } });
+  // pgCK 0.5.5+ needs no projectKind and declares its own starting rule. The client still guesses
+  // nothing: an unsupplied value is ABSENT from the payload, never filled in.
+  await k.germinate().catch(() => {});
+  ok('nothing supplied → dispatched with `project` alone', JSON.stringify(sent) === '{"project":"t"}');
+  sent = null;
   const g = await k.germinate({ projectKind: 'shared' });
   ok("payload key is `project` (never `kernel`)", g.project === 't');
+  ok('projectKind still sent when supplied (doors before 0.5.2 need it)', sent.projectKind === 'shared' && !('agreement' in sent));
+  await k.germinate({ agreement: 'bot+human', label: 'L' }).catch(() => {});
+  ok('agreement passed on verbatim, projectKind not invented beside it', sent.agreement === 'bot+human' && sent.label === 'L' && !('projectKind' in sent));
   const { k: kr } = mk({ 'kernel.germinate': () => ({ ok: false, refused: true, sqlstate: 'P0001', error: 'x' }) });
-  let err2 = null; await kr.germinate({ projectKind: 'shared' }).catch((e) => { err2 = e; });
-  ok('refusal throws with sqlstate verbatim', err2?.sqlstate === 'P0001' && err2?.refused === true);
+  let err2 = null; await kr.germinate().catch((e) => { err2 = e; });
+  ok('refusal throws with sqlstate verbatim (an older door asking for projectKind says so itself)', err2?.sqlstate === 'P0001' && err2?.refused === true);
 }
 console.log('R4.2 — surface.* namespace');
 {
@@ -172,6 +179,13 @@ console.log('AUDIT — namespaces are memoized, one call helper (dedup + stable 
   const { k } = mk();
   ok('k.surface === k.surface (built once, not per access)', k.surface === k.surface);
   ok('k.clock === k.clock (built once, not per access)', k.clock === k.clock);
+}
+
+console.log('a refusal that is thrown has the door\'s code in `code` (pgCK 0.6.1)');
+{
+  const e = refusalError('get', { ok: false, refused: true, sqlstate: '42501', error: 'ckp.seal: not_your_workspace — …', code: 'not_your_workspace' });
+  ok('the code is a field, the text stays', e.code === 'not_your_workspace' && e.sqlstate === '42501' && /ckp\.seal/.test(e.message));
+  ok('a door that sends none reads null, never a code taken from the text', refusalError('get', { ok: false, refused: true, error: 'ckp.seal: not_your_workspace — …' }).code === null);
 }
 
 console.log(`\nsmoke-bus: ${pass} passed, ${fail} failed`);

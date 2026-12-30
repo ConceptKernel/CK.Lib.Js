@@ -121,13 +121,10 @@ if (sealed?.id) {
     typeof r.registryDigest === 'string' && r.registryDigest.length === 64, `${r.registryDigest.slice(0, 16)}… · count ${r.count} (informational)`);
 }
 
-// R12 — charter §3 held at the new act: germinate refuses to guess, locally
-{
-  let threw = null;
-  try { await k.germinate({}); } catch (e) { threw = e; }
-  ok('R12', 'germinate({}) throws locally naming projectKind — before any wire I/O',
-    !!threw && /projectKind/.test(threw.message));
-}
+// R12 — RETIRED (#21 follow-up): it called germinate({}) and relied on the local throw to keep it
+// off the wire. That throw is gone, so the same call would germinate for real. Held offline now, in
+// tests/smoke-bus.mjs R4.1.
+skipped('R12', 'germinate({}) throws locally', 'the local check is retired; see smoke-bus R4.1');
 
 // R7 — the bus frame carries the consistency token (and the fifth stamp key discipline)
 {

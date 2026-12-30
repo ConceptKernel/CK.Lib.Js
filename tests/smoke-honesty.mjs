@@ -50,51 +50,40 @@ console.log('T-D2 — error results carry refused + sqlstate verbatim');
   ok('fault: sqlstate is null', w.sqlstate === null);
 }
 
-// ── T-D3: refresh backoff + terminal state ───────────────────────────────────────────────────
-console.log('T-D3 — the refresh loop backs off and gives up loudly');
-const fakeJwt = () => 'h.' + Buffer.from(JSON.stringify({ sub: 'u', exp: 9999999999 })).toString('base64url') + '.s';
-function mkAuthedClient() {
-  const c = new CKClient({ kernel: 't' });
-  c.auth = { anonymous: false, userId: 'u', token: fakeJwt(), refreshToken: 'r', expiresAt: new Date(Date.now() + 1000), claims: { exp: 1 } };
-  return c;
+// Issue #21 part 2: a refusal is passed through WHOLE. A fixed list of fields drops whatever the
+// door learns to say next — and the dropped fields are the ones that say how to correct the call.
+{
+  const undeclared = { ok: false, refused: true, error: 'undeclared_patch_key', sqlstate: '42704', key: 'nope', type: 'https://example.org/r#Note', declared: ['text'] };
+  const k = mkKernel((verb) => (verb === 'instance.update' ? undeclared : { ok: true }));
+  const w = await k.update('id1', { nope: 1 });
+  ok('#21: the wrong field and the declared ones reach the caller', w.key === 'nope' && w.declared?.[0] === 'text');
+  ok('#21: defaults stay null-honest beside the passed-through fields', w.id === null && w.hint === null && w.ok === false);
+}
+// The same for a write that worked. pgCK 0.6.3 lets a record go that today's rules would refuse, and `note` is the only place
+// that says nothing judged it.
+{
+  const NOTE = 'the rules of today would refuse this record, so nothing judged it now. It keeps the stamps it had';
+  const k = mkKernel((verb) => (verb === 'instance.retire' ? { ok: true, id: 'cup-1', verified: true, reason: 'old', retiredAtEpoch: 5, note: NOTE } : { ok: true }));
+  const w = await k.retire('cup-1', 'old');
+  ok('a write that worked says all the door said', w.ok === true && w.note === NOTE && w.retiredAtEpoch === 5 && w.reason === 'old');
+  ok('…and what it did not say stays null', w.createdBy === null && w.warnings === null && w.urn === 'cup-1' && w.local === 'cup-1');
 }
 {
-  const c = mkAuthedClient();
-  let fetches = 0;
-  globalThis.fetch = async () => { fetches++; throw new Error('CONNECTION_CLOSED'); };
-  const statuses = [];
-  c.on('status', (s) => statuses.push(s));
-
-  await c._maybeRefreshToken();
-  ok('failure #1 attempts the fetch', fetches === 1);
-  await c._maybeRefreshToken();
-  ok('immediately after a failure: backoff suppresses the retry', fetches === 1);
-
-  for (let i = 2; i <= 5; i++) { c._refreshNextAttempt = 0; await c._maybeRefreshToken(); }
-  ok('failures #2–#5 attempted once the backoff window passes', fetches === 5);
-  ok('terminal after 5 consecutive failures', c._refreshExhausted === true);
-  ok('terminal state fell back to anonymous (v1.3 rule)', c.auth.anonymous === true);
-  const exhaustedEvents = statuses.filter((s) => s.auth && s.auth.refreshExhausted === true);
-  ok('give-up emitted on status exactly once', exhaustedEvents.length === 1);
-
-  c._refreshNextAttempt = 0;
-  await c._maybeRefreshToken();
-  ok('after terminal: no further fetch, ever', fetches === 5);
-}
-{
-  const c = mkAuthedClient();
-  let fetches = 0, failNext = 2;
-  globalThis.fetch = async () => {
-    fetches++;
-    if (failNext-- > 0) throw new Error('CONNECTION_CLOSED');
-    return { ok: true, async json() { return { access_token: fakeJwt(), expires_in: 300 }; } };
+  const notYours = { ok: false, refused: true, error: 'not_your_record', sqlstate: '42501', id: 'r1', kernel: 'other-workspace', type: 'https://example.org/r#Note', hint: 'h' };
+  const writes = {
+    'instance.create':     (k) => k.create('https://example.org/r#Note', { text: 'x' }),
+    'instance.update':     (k) => k.update('r1', { text: 'x' }),
+    'instance.link':       (k) => k.link('r1', 'urn:p', 'r2'),
+    'instance.retire':     (k) => k.retire('r1', 'why'),
+    'instance.transition': (k) => k.transition('r1', 'done'),
   };
-  await c._maybeRefreshToken(); c._refreshNextAttempt = 0;
-  await c._maybeRefreshToken(); c._refreshNextAttempt = 0;
-  await c._maybeRefreshToken();                                   // succeeds
-  ok('a success resets the failure counter', fetches === 3 && (c._refreshFailures || 0) === 0 && !c._refreshExhausted);
+  for (const [verb, act] of Object.entries(writes)) {
+    const w = await act(mkKernel((v) => (v === verb ? notYours : { ok: true })));
+    ok(`#21: ${verb} says whose record it is`, w.kernel === 'other-workspace' && w.type === 'https://example.org/r#Note' && w.sqlstate === '42501');
+  }
 }
-delete globalThis.fetch;
+
+const fakeJwt = () => 'h.' + Buffer.from(JSON.stringify({ sub: 'u', exp: 9999999999 })).toString('base64url') + '.s';
 
 // ── T-D4: tier is on the status envelope; a downgrade is loud; still credential-free ─────────
 console.log('T-D4 — identity downgrade is loud, and carries no credential');
@@ -103,7 +92,7 @@ console.log('T-D4 — identity downgrade is loud, and carries no credential');
   const statuses = [];
   c.on('status', (s) => statuses.push(s));
 
-  c.auth = { anonymous: false, userId: 'u', token: fakeJwt(), refreshToken: 'r', claims: { exp: 123 } };
+  c.auth = { anonymous: false, userId: 'u', token: fakeJwt(), claims: { exp: 123 } };
   c._emitStatus();
   const first = statuses.at(-1);
   ok('verified session → tier "verified"', first.auth.tier === 'verified');
@@ -112,7 +101,7 @@ console.log('T-D4 — identity downgrade is loud, and carries no credential');
   c._emitStatus();
   ok('steady-state re-emit carries no tierChanged', statuses.at(-1).tierChanged === undefined);
 
-  c._setAnonymous();
+  c.auth = { anonymous: true, userId: null, token: null };
   c._emitStatus();
   const down = statuses.at(-1);
   ok('downgrade → tier "anonymous"', down.auth.tier === 'anonymous');
@@ -176,7 +165,6 @@ console.log('T-D7′ — dispatchMode is a refused option (the strict guard repl
 console.log("T-NEW — unverified dispatch throws (id-form is the only publish)");
 {
   const c = new CKClient({ kernel: 'ck-lib-js', wssEndpoint: 'wss://x/wss', subscribe: ['result'] });
-  c._maybeRefreshToken = async () => {};
   c.nc = { publish() {}, subscribe: () => ({ [Symbol.asyncIterator]() { return { next: async () => ({ done: true }) }; }, unsubscribe() {} }) };
   let threw = null;
   try { await c.dispatch('instance.create', 'ckp://Kernel#ck-lib-js', { type: 'urn:x' }); } catch (e) { threw = e; }

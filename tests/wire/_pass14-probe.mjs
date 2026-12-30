@@ -28,7 +28,7 @@ await probe('surface.unshaped', () => k.do('surface.unshaped', {}));
 console.log('\n### §6 · small wire facts');
 await probe('signal.boundary with the WRONG keys (payload contract is {about,dwellMillis,events})', () => k.do('signal.boundary', { concept: 'x', boundary: 'y', dwellMillis: 10 }));
 await probe('instance.get ckp://Kernel#pgck  (refusal names the accepted forms)', () => k.do('instance.get', { id: 'ckp://Kernel#pgck' }));
-await probe('surface.check  (engineIdentity · roster populations · storage)', () => k.do('surface.check', {}));
+await probe('surface.check  (engineIdentity · roster populations · storage)', () => k.do('surface.check', { roster: true, perKernel: true }));
 
 console.log('\n### §3 · verbs the facade does not cover — do they route?');
 for (const v of ['adoption.check', 'project.resolve', 'authority.mine', 'fleet.adoptions', 'integrity.check', 'instance.explain', 'surface.explain', 'kernels.list']) {

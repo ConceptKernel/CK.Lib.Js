@@ -40,8 +40,11 @@ try { seat = await act(SEAT); } catch (e) { console.log(`BROKEN — activation a
 
 console.log('M1/M2 — one door, roster union, germination IS existence');
 try {
-  const s = await seat.surface.check();
-  const union = s.roster?.union ?? [];
+  // From pgCK 0.6.0 a reply can leave the names out ({"roster": false}), so this asks for them. No list is
+  // not "no kernels": germinating on that reading would create what already exists, so it stops here.
+  const s = await seat.surface.check({ roster: true });
+  const union = s.roster?.union;
+  if (!Array.isArray(union)) throw new Error('surface.check {"roster": true} carries no roster.union, so whether the kernels exist is unknown');
   const need = [ALPHA, BETA].filter((k) => !union.includes(k));
   for (const k of need) {
     const g = await seat.do('kernel.germinate', { project: k, projectKind: k === ALPHA ? 'personal' : 'shared', label: `CK.Lib.Js FOUNDATION test kernel (${k === ALPHA ? 'personal' : 'shared'})` });
@@ -50,7 +53,7 @@ try {
   if (!need.length) skipped('W1', 'germinate test kernels', 'both already in the roster union');
   if (need.length) await new Promise((r) => setTimeout(r, 8000));
   a = await act(ALPHA); a2 = await act(ALPHA); b = await act(BETA);
-  const sa = await a.surface.check();
+  const sa = await a.surface.check({ roster: true });
   ok('W1b', 'the new names route within the bgworker window and answer as themselves', sa.kernel === ALPHA && sa.state === 'germinated', `union ${sa.roster?.union?.length} · alpha epoch ${sa.epoch}`);
 } catch (e) { console.log(`BROKEN — test kernels: ${e.message}`); process.exit(1); }
 

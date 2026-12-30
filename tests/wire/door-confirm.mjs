@@ -63,7 +63,7 @@ try {
   // this door actually serves. Absent fields render honestly as not-served — a pre-floor door
   // is reported, not failed; a version number is never a measurement, and neither is this a
   // conformance verdict (that is door-suite's job once a door claims the floor).
-  const chk = await c.dispatch('surface.check', `ckp://Kernel#${KERNEL}`, {}, { timeout: 12000 }).catch(() => null);
+  const chk = await c.dispatch('surface.check', `ckp://Kernel#${KERNEL}`, { roster: true }, { timeout: 12000 }).catch(() => null);
   if (chk?.ok) {
     const ep = chk.epoch ?? '?';
     const roster = chk.roster

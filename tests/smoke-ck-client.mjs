@@ -13,9 +13,8 @@ const noopSub = { [Symbol.asyncIterator]() { return { next: async () => ({ done:
 
 function mkClient(kernel, gov) {
   const c = new CKClient({ kernel, gov, wssEndpoint: 'wss://test/wss', subscribe: ['result'] });
-  c._maybeRefreshToken = async () => {};                 // no Keycloak in the harness
   // v1.6.1: dispatch REQUIRES a verified identity (door §2/§4 — id-form is the only publish).
-  c.auth = { anonymous: false, userId: 'test-sub', token: 't', refreshToken: null, claims: { sub: 'test-sub' } };
+  c.auth = { anonymous: false, userId: 'test-sub', token: 't', claims: { sub: 'test-sub' } };
   const subs = [];
   c.nc = {
     publish: (subject) => {                              // capture subject + resolve the pending dispatch
@@ -120,7 +119,6 @@ const oneMsgSub = (msg) => ({
 });
 const deliver = async (headers) => {
   const c = new CKClient({ kernel: 'pgCK', subscribe: ['event'] });
-  c._maybeRefreshToken = async () => {};
   const msg = { subject: 'event.kernel.pgck.Task.sealed', headers, data: enc.encode(JSON.stringify({ '@id': 'urn:ckp:demo/task/1', '@type': 'Task' })) };
   c.nc = { publish() {}, subscribe: (topic) => (topic === 'event.kernel.pgck.>' ? oneMsgSub(msg) : noopSub) };
   let got = null; c.on('event', (m) => { got = m; });
@@ -142,7 +140,7 @@ console.log('ck-client.js — id-scoped dispatch subject (verified → own id se
   // v1.6.1: an unverified connection cannot dispatch AT ALL — the bare form is retired with
   // the anonymous posture (door §4: id-form is the ONLY publish).
   const a = mkClient('demo-board', 'pgCK');
-  a.auth = { anonymous: true, userId: null, token: null, refreshToken: null };
+  a.auth = { anonymous: true, userId: null, token: null };
   let anonThrew = null;
   try { await a.dispatch('instance.create', 'ckp://Kernel#demo-board', { type: 'urn:ckp:demo/type/Board' }); }
   catch (e) { anonThrew = e; }
@@ -162,6 +160,52 @@ console.log('ck-client.js — id-scoped dispatch subject (verified → own id se
   ok('delegated agent.* → target kernel, id-form (door §4: the only publish)', d.__lastSubject === 'input.kernel.demo-board.id.alice.action.agent.execute');
 }
 
+
+// ── a broker refusal fails ITS dispatch at once (#20) ──────────────────────────────────────────
+// The frames are what the vendored NATS client really emits, captured on a door: the refused subject
+// is at the TOP level, beside `data`; `data` is only the code. Read from inside `data`, no refusal ever
+// matched a dispatch, and every caller waited out the full dispatchTimeout for an answer already known.
+console.log('ck-client.js — a broker refusal fails its own dispatch at once (#20)');
+{
+  const refusal = (operation, subject) => ({ type: 'error', data: 'PERMISSIONS_VIOLATION', permissionContext: { operation, subject } });
+  const mkWire = () => {
+    const c = mkClient('demo-board', 'pgCK');
+    const sent = [], errors = [];
+    let push; const queue = []; let wake = null;
+    push = (s) => { queue.push(s); wake?.(); };
+    c.on('error', (e) => errors.push(e));
+    c.nc = {
+      publish: (subject) => sent.push(subject), subscribe: () => noopSub, closed: () => new Promise(() => {}),
+      status: async function* () { for (;;) { while (queue.length) yield queue.shift(); await new Promise((r) => { wake = r; }); } },
+    };
+    c._watchConnection();
+    return { c, sent, errors, push };
+  };
+  const outcome = (p) => Promise.race([p.then((v) => ({ v }), (err) => ({ err, e: String(err.message) })), new Promise((r) => setTimeout(() => r({ waiting: true }), 60))]);
+
+  const w = mkWire();
+  const refused = w.c.dispatch('instance.query', 'ckp://Kernel#demo-board', {}, { timeout: 500 });
+  const granted = w.c.dispatch('affordances', 'ckp://Kernel#demo-board', {}, { timeout: 500 });
+  refused.catch(() => {}); granted.catch(() => {});
+  await new Promise((r) => setTimeout(r, 0));
+  w.push(refusal('publish', w.sent[0]));
+  const a = await outcome(refused), b = await outcome(granted);
+  ok('the refused dispatch rejects at once and says the broker refused it', /refused by broker/.test(a.e ?? '') && /PERMISSIONS_VIOLATION/.test(a.e ?? ''));
+  ok('the error carries the broker\'s code and context as data, so nobody matches the text',
+     a.err?.code === 'PERMISSIONS_VIOLATION' && a.err?.permissionContext?.operation === 'publish' && a.err?.permissionContext?.subject === w.sent[0]);
+  ok('…and does not pass for a verdict of the door (no refused, no sqlstate)', !!a.err && a.err.refused === undefined && a.err.sqlstate === undefined);
+  ok('another dispatch in flight is left alone', b.waiting === true);
+  ok('the error event names the operation and the subject', w.errors.some((e) => e.op === 'publish' && e.subject === w.sent[0]));
+  w.c._resolvePending([...w.c._pending.keys()].pop(), { ok: true });
+  ok('…and that other dispatch still gets its own answer', (await outcome(granted)).v?.ok === true);
+
+  const h = mkWire();
+  h.c._guardedSubscribe('result.kernel.nobody.>', 'gov', () => {});
+  h.push(refusal('subscription', 'result.kernel.nobody.>'));
+  await new Promise((r) => setTimeout(r, 5));
+  const health = h.c.subjects().find((x) => x.subject === 'result.kernel.nobody.>');
+  ok('a refused subscription reads refused in subjects(), not subscribed', health?.state === 'refused' && health?.scope === 'gov');
+}
 
 // ── version self-identification (2026-08-18 — v1.5.12) ───────────────────────────────────────────
 // cklib shipped NO version identifier through v1.5.11. Measured: no version string in ck.js /

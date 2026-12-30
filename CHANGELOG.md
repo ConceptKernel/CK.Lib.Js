@@ -2,6 +2,61 @@
 
 All notable changes to CK.Lib.Js are documented here.
 
+## [1.7.0] — 2026-12-30
+
+**The app owns the token, and a module can be adopted by agreement.** 16 suites, 488 checks, 0 failed. Update from any
+earlier version: before this one the login token was in the headers of every message a client sent.
+
+**Security**
+
+- **The token is no longer in every message.** `ck-client.js` put `Authorization: Bearer <token>` in the headers of each call.
+  It is now shown once, when connecting, and appears in no message.
+
+**Removed — this can break an app**
+
+- `login()`, `logout()` and the options `authEndpoint`, `realm`, `clientId` and `authenticator`. The client holds no password and
+  no refresh token and makes no HTTP call. Pass **`tokenProvider`**, a function that returns the current token. It is required, and
+  an option that no longer exists is refused by name. (#14)
+- `germinate()` no longer insists on `projectKind`. It sends what it is given; a door that needs the value says so.
+
+**Added**
+
+- `adoption.propose()` and `adoption.proposeDrop()`: adopt or remove a module by agreement, for a kernel where others have a say
+  (**needs pgCK 0.6.2**). `state` is `applied` or `pending`; while it is `pending` there is nothing to load. A plain `adopt()` in such
+  a kernel comes back with the door's refusal `needs_agreement`, whole.
+- `proposals()`: what waits for an agreement, why it was proposed, who has agreed and what it would change, as the door says
+  it. `proposeDrop()` takes a list as well. (**Both need pgCK 0.6.3**, which is not released yet. A door without them refuses, and
+  `proposals()` then throws. It never returns an empty list for a refusal.)
+- `vote()`, `propose()`, `govern()`, `adoption.propose()` and `adoption.proposeDrop()` take a `reason`. A kernel can demand one of
+  every vote.
+- `adoption.dryRun()` reports `door_refuses` when the door says beforehand that it would refuse (pgCK 0.6.1).
+
+**Changed**
+
+- **Lost lines.** `tokenProvider` is asked again for every try, so an expired token is not shown twice. The waits double up to 10 s,
+  ten tries last 75 s, and tries made while the computer slept do not count. A call that was waiting for a reply learns at once
+  that the line is gone.
+- **A refusal by the broker** ends the call it belongs to at once, instead of at its timeout. (#20)
+- **Replies come back whole**, refusals and successful writes alike. A fixed list of fields used to drop what the door learned to say
+  later. Errors carry the door's `code`. (#21)
+- **Whose record it is** is for the door to say, where it does (`not_your_record`, from pgCK 0.5.6). The client's own guard stays for
+  doors that do not. (#21)
+- `surface.same()` believes the door's `exists` (pgCK 0.6.0) and gives no verdict on a graph that is not there.
+- `govern()` throws with the door's own reason when a vote is counted but the change is turned down.
+
+**Fixed**
+
+- **Connecting twice opened two lines.** `CK.activate(kernel, { transport })` dialled again when the app had already connected that
+  transport. Every event then arrived twice, and the first line stayed open after `close()`. `connect()` on a connected client is now
+  the same line; for a new token, `disconnect()` and `connect()`.
+- The options `hydrate`, `discoveryTimeout`, `replaceById`, `dedupBySeq` and `recentCapacity` of `CK.activate()` were refused as unknown
+  unless a transport was passed in.
+- `surface`, `clock` and `adoption` of a handle derived with `Object.create()` spoke for the original handle.
+
+**Confirmed on a live door.** `door-confirm`, `door-suite` and the new `release-confirm-1.7.0`, all read-only, on pgCK 0.6.2. The
+calls for modules by agreement and for proposals were tried on a test door with pgCK 0.6.2 and with 0.6.3 before its release.
+Not tried: a page in a browser.
+
 ## [1.6.6] — 2026-09-12
 
 **The alignment release — two documents that were never written, and a header that described the

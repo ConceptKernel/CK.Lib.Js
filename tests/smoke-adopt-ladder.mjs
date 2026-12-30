@@ -22,7 +22,7 @@ const attempt = async (fn) => { try { return { v: await fn(), e: null }; } catch
 /** A fake 0.4.112 door. `placed` = modules with a loader record (null record = pgRDF#120);
  *  `graphed` = projects that hold graphs; `rows` = this seat's adoption.check rows. */
 const door = ({ state = 'germinated', epoch = 3, placed = { [WAVE]: FIX_REC }, graphed = ['urn:ckp:project:ck-lib-js'],
-                rows = [], sealOk = true, checkFault = false, referenceBand = true, engine = null } = {}) => {
+                rows = [], sealOk = true, checkFault = false, referenceBand = true, engine = null, refusal = null, change = null } = {}) => {
   const calls = [];
   const ref = (b) => {
     if (!referenceBand || b.type !== `${CORE}Adoption`) return {};
@@ -34,7 +34,7 @@ const door = ({ state = 'germinated', epoch = 3, placed = { [WAVE]: FIX_REC }, g
     if (!resolves) warnings.push({ ok: false, check: 'moduleResolves', resultMessage: `the adopts IRI (${b.adopts}) names NO non-empty graph in this store — sealed, this adoption composes NOTHING (the census's malformed class).`, resultSeverity: 'sh:Warning' });
     if (match === false) warnings.push({ ok: false, check: 'sourceDigestMatch', resultMessage: `the claimed sourceDigest does not match the loader's record for these bytes (sourceRecorded ${rec}) — doctrine wearing a digest.`, resultSeverity: 'sh:Warning' });
     if (target === false) warnings.push({ ok: false, check: 'targetHasGraphs', resultMessage: `intoProject (${b.intoProject}) reduces to a project segment with NO graphs in this store (the census's orphaned class).`, resultSeverity: 'sh:Warning' });
-    return { reference: { moduleResolves: resolves, sourceRecorded: rec, targetHasGraphs: target, sourceDigestMatch: match }, warnings };
+    return { reference: { moduleResolves: resolves, sourceRecorded: rec, targetHasGraphs: target, sourceDigestMatch: match, ...(refusal ? { refusal } : {}) }, warnings };
   };
   const shacl = (b) => {
     if (b.type === `${CORE}Adoption`) return ['adopts', 'intoProject', 'intoEpoch', 'sourceDigest'].filter((k) => b[k] == null)
@@ -54,11 +54,13 @@ const door = ({ state = 'germinated', epoch = 3, placed = { [WAVE]: FIX_REC }, g
           if (checkFault && sealedIds) throw new Error('timeout');
           return { ok: true, drifted: false, modules: rows };
         case 'instance.create': {
+          if (refusal) return { ok: false, refused: true, sqlstate: '42501', error: `ckp.seal: ${refusal.code} — not yours`, ...refusal };
           if (!sealOk) return { ok: false, refused: true, sqlstate: '22023', error: 'shape_violation' };
           sealedIds++; const id = `${payload.type === `${CORE}Supersession` ? 'supersession' : 'adoption'}-${sealedIds}`;
           return { ok: true, id, verified: true, createdBy: 'urn:ckp:participant:1f0951f0-…', ...ref(payload) };
         }
         case 'instance.get':      return payload.id === 'nope' ? { ok: false, refused: true, sqlstate: '42704', error: 'unknown_instance' } : { ok: true, instance: { body: { '@id': `ckp://Adoption#${String(payload.id).replace(/^.*[#:]/, '')}`, type: `${CORE}Adoption` } } };
+        case 'kernel.propose_change': return change?.(payload) ?? { ok: false, refused: true, sqlstate: '22023', error: 'op_has_no_projector', op: payload.op };
         case 'fleet.adoptions':   return { ok: true, adoptions: [], malformedCount: 0, orphanedCount: 0 };
         case 'integrity.check':   return { ok: true, healthy: true, findings: [] };
         default: return { ok: false, refused: true, sqlstate: '42704', error: 'unknown_affordance' };
@@ -143,6 +145,32 @@ console.log('R26 — dryRun(): instance.validate IS the dry-run; findings named 
   const { v } = await attempt(() => k.adoption.dryRun({ adopts: WAVE }));
   ok('drifted + reloaded (from the row) are WARN findings; ok stays true', v?.ok === true && v.findings.some((f) => f.code === 'module_drifted' && f.severity === 'warn') && v.findings.some((f) => f.code === 'source_reloaded' && f.severity === 'warn'));
 }
+{
+  // pgCK 0.6.1 (claim refusal-carries-violations): an adopted module whose graph is gone is exists:false, drifted:true.
+  const { k } = door({ placed: {}, rows: [{ ...ROW, exists: false, drifted: true, sourceRecorded: null, sourceLoads: null, sourceDigestMatch: null }] });
+  const { v } = await attempt(() => k.adoption.dryRun({ adopts: WAVE }));
+  ok('a module whose graph is gone ⇒ module_absent refuses, and nothing speaks of moved bytes', v?.ok === false && v.findings.some((f) => f.code === 'module_absent' && f.severity === 'refuse') && !v.findings.some((f) => f.code === 'module_drifted'));
+}
+
+console.log('pgCK 0.6.1 — the door says beforehand that it will refuse, and the refusal stays the door\'s (claim adopt-or-propose)');
+{
+  // The form of `reference.refusal` and of `code` is read from pgCK's source at 31aceec, not measured on a door.
+  const NO = { code: 'not_your_workspace', kernel: 'ck-lib-js', hint: 'which modules belong to ck-lib-js is said by that workspace or its person' };
+  const { k, verbs } = door({ refusal: NO });
+  const { v } = await attempt(() => k.adoption.dryRun({ adopts: WAVE }));
+  const x = v?.findings.find((f) => f.code === 'door_refuses');
+  ok('dryRun ⇒ ok:false with the finding door_refuses, the door\'s refusal verbatim on it, nothing sealed', v?.ok === false && v.conforms === true && x?.severity === 'refuse' && JSON.stringify(x.refusal) === JSON.stringify(NO) && !verbs().includes('instance.create'));
+  const { v: w, e } = await attempt(() => k.adoption.adopt({ adopts: WAVE }));
+  ok('adopt ⇒ the door is asked and ITS refusal comes back whole, not a local throw', !e && w?.ok === false && w.refused === true && w.sqlstate === '42501' && w.code === 'not_your_workspace' && w.kernel === 'ck-lib-js' && w.hint === NO.hint);
+  const absent = door({ refusal: NO, placed: {} });
+  const { e: e2 } = await attempt(() => absent.k.adoption.adopt({ adopts: WAVE }));
+  ok('NEGATIVE CONTROL — with a finding of its own as well, the client still declines to send', e2?.localGuard === 'R25' && !absent.verbs().includes('instance.create'));
+}
+{
+  const { k } = door({ rows: [{ ...ROW, adoption: 'ckp://Adoption#adoption-1' }] });
+  const { v: w } = await attempt(() => k.adoption.adopt({ adopts: WAVE }));
+  ok('the confirmation names the adoption the door compared', w?.ok === true && w.check?.adoption === 'ckp://Adoption#adoption-1');
+}
 
 console.log('R25.2 — the digest rule: a record beats a transcription; absence stops by name');
 {
@@ -218,6 +246,93 @@ console.log('R28 — create() on core#Adoption takes the ladder; other types do 
   ok('NEGATIVE CONTROL — a non-Adoption create dispatches NO pre-flight reads', JSON.stringify(verbs()) === '["instance.create"]');
   const w = await k.create('urn:ckp:ck-lib-js/type/BeatNote', { text: 'y' });
   ok('writeResult is null-honest for reference/warnings on a seal that carries none', w.reference === null && w.warnings === null);
+}
+
+console.log('pgCK 0.6.2 — where the kernel\'s rule needs others to agree, the plain record is refused (claims adopt-or-propose, module-needs-agreement)');
+{
+  // The refusal is as pgCK's agent described it on 2026-12-30. No door has it yet.
+  const NO = { code: 'needs_agreement', kernel: 'ck-lib-js', agreement: 'human', op: 'adopt_module', detail: { adopts: WAVE }, hint: 'propose it' };
+  for (const [name, act] of [['adopt', (k) => k.adoption.adopt({ adopts: WAVE })], ['supersede', (k) => k.adoption.supersede('adoption-1')]]) {
+    const { k, verbs } = door({ refusal: NO });
+    const { v, e } = await attempt(() => act(k));
+    ok(`${name} ⇒ the door's refusal reaches the caller whole, with the proposal it says to send`, !e && v?.ok === false && v.refused === true && v.sqlstate === '42501' && Object.keys(NO).every((f) => JSON.stringify(v[f]) === JSON.stringify(NO[f])));
+    ok('…and nothing is proposed in its place', verbs().filter((x) => x === 'instance.create').length === 1 && !verbs().some((x) => /^kernel\./.test(x)));
+  }
+}
+
+console.log('pgCK 0.6.2 — propose() and proposeDrop(): a module by agreement (claim adopt-or-propose)');
+{
+  // The ops, their fields and the reply are those of pgCK 0.6.2, tried on pgCK's test door on 2026-12-30.
+  const PID = 'ckp://Proposal#proposal-1', NEW = 'ckp://Adoption#adoption-9', OLD = 'ckp://Adoption#adoption-1';
+  const reply = (state, more = {}) => (p) => ({ ok: true, op: p.op, state, proposal: 'proposal-1', proposal_iri: PID, agreement: { rule: state === 'applied' ? 'bot' : 'human', state: state === 'applied' ? 'settled' : 'waiting' }, ...more });
+  const only = (d) => d.payloads('kernel.propose_change');
+  {
+    const d = door({ change: reply('pending', { label: 'Wave', types: 6 }) });
+    const { v, e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
+    ok('it proposes adopt_module with the digest the door recorded, and nothing else', !e && only(d).length === 1 && JSON.stringify(only(d)[0]) === JSON.stringify({ op: 'adopt_module', detail: { adopts: WAVE, sourceDigest: FIX_REC } }));
+    ok('no plain record is made', !d.verbs().includes('instance.create'));
+    ok('a proposal that waits says so: the door\'s state, its agreement and what it told about the module, whole', v?.ok === true && v.state === 'pending' && v.agreement?.rule === 'human' && v.label === 'Wave' && v.types === 6 && v.iri === PID);
+    ok('…and nothing about it reads as a module that can be loaded', v?.check === null && v.checkError === null && v.id === undefined);
+  }
+  {
+    const d = door({ rows: [{ ...ROW, adoption: NEW }], change: reply('applied', { applied: { adoption: NEW, replaced: [] }, epoch: 4 }) });
+    const { v } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
+    ok('one that settles at once is confirmed like adopt(): digest, loads and verdict from adoption.check', v?.state === 'applied' && v.applied?.adoption === NEW && v.check?.verdict === 'verified' && v.check.adoption === NEW && d.verbs().lastIndexOf('adoption.check') > d.verbs().indexOf('kernel.propose_change'));
+  }
+  {
+    const d = door({ checkFault: true, change: reply('applied', { applied: { adoption: NEW, replaced: [] } }) });
+    d.k._transport.dispatch = ((f) => async (verb, ...x) => { if (verb === 'adoption.check' && d.verbs().includes('kernel.propose_change')) throw new Error('timeout'); return f(verb, ...x); })(d.k._transport.dispatch);
+    const { v, e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
+    ok('a confirmation that fails does not hide a change that landed', !e && v?.ok === true && v.state === 'applied' && v.check === null && /timeout/.test(v.checkError ?? ''));
+  }
+  {
+    const d = door({ change: reply('pending') });
+    await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: 'adoption-1' }));
+    ok('replaces: the @id is read from the door and sent as it stands there', only(d)[0]?.detail.replaces === OLD && d.verbs().includes('instance.get'));
+    const { e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: 'nope' }));
+    ok('…one the door does not know is its refusal, and nothing is proposed', e?.refused === true && e.sqlstate === '42704' && only(d).length === 1);
+    const { e: e2 } = await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: WAVE }));
+    ok('…and a module name in its place is refused here, by name', e2?.localGuard === 'R32' && only(d).length === 1);
+  }
+  {
+    const d = door({ placed: {}, change: reply('pending') });
+    const { e } = await attempt(() => d.k.adoption.propose({ adopts: 'urn:ckp:module:doesnotexist' }));
+    ok('the same check as adopt(): a module that is not there is not proposed', e?.localGuard === 'R25' && /^propose:/.test(e.message) && only(d).length === 0);
+    const w = door({ change: reply('pending') });
+    const { e: e2 } = await attempt(() => w.k.adoption.propose({ adopts: WAVE, sourceDigest: FIX_SUP }));
+    ok('…and neither is a digest the door\'s record contradicts', e2?.findings?.some((f) => f.code === 'digest_disagrees') && only(w).length === 0);
+  }
+  {
+    const d = door({ refusal: { code: 'needs_agreement', kernel: 'ck-lib-js', agreement: 'human', op: 'adopt_module', detail: { adopts: WAVE } }, change: reply('pending') });
+    const { v, e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
+    ok('that the door would refuse the PLAIN record does not stop the proposal, which is the way it points to', !e && v?.state === 'pending');
+  }
+  {
+    const d = door();
+    const { v, e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
+    ok('a door without the op refuses, and that refusal comes back whole: no plain record in its place', !e && v?.ok === false && v.refused === true && v.error === 'op_has_no_projector' && v.op === 'adopt_module' && !d.verbs().includes('instance.create'));
+  }
+  {
+    const d = door({ change: reply('applied', { applied: { dropped: [OLD] } }) });
+    const { v } = await attempt(() => d.k.adoption.proposeDrop({ adopts: WAVE }));
+    ok('proposeDrop() proposes drop_module for that module, in one call', JSON.stringify(d.verbs()) === '["kernel.propose_change"]' && JSON.stringify(only(d)[0]) === JSON.stringify({ op: 'drop_module', detail: { adopts: WAVE } }));
+    ok('…and gives back the door\'s reply whole', v?.ok === true && v.state === 'applied' && v.applied?.dropped?.[0] === OLD && v.iri === PID);
+    const why = door({ change: reply('pending') });
+    await attempt(() => why.k.adoption.proposeDrop({ adopts: WAVE, reason: 'nobody uses it' }));
+    ok('the reason for a removal goes to the door, beside the detail', JSON.stringify(only(why)[0]) === JSON.stringify({ op: 'drop_module', detail: { adopts: WAVE }, reason: 'nobody uses it' }));
+    await attempt(() => why.k.adoption.propose({ adopts: WAVE, reason: 'we need its types' }));
+    ok('…and the reason for an adoption too', only(why)[1]?.op === 'adopt_module' && only(why)[1].reason === 'we need its types' && !('reason' in only(why)[1].detail));
+    await attempt(() => why.k.adoption.proposeDrop({ adopts: [WAVE, 'urn:ckp:module:x'] }));
+    ok('several modules go in one proposal (pgCK 0.6.3)', JSON.stringify(only(why)[2]) === JSON.stringify({ op: 'drop_module', detail: { adopts: [WAVE, 'urn:ckp:module:x'] } }));
+    const { e: e0 } = await attempt(() => why.k.adoption.proposeDrop({ adopts: [] }));
+    ok('…and an empty list names no module: refused before anything is sent', /`adopts`/.test(e0?.message ?? '') && only(why).length === 3);
+    const { e } = await attempt(() => d.k.adoption.proposeDrop({}));
+    const { e: e2 } = await attempt(() => d.k.adoption.propose({}));
+    ok('both name `adopts` when it is missing, before anything is sent', /`adopts`/.test(e?.message ?? '') && /`adopts`/.test(e2?.message ?? '') && only(d).length === 1);
+    const no = door();
+    const { v: v2, e: e3 } = await attempt(() => no.k.adoption.proposeDrop({ adopts: WAVE }));
+    ok('…and a refusal comes back as one', !e3 && v2?.ok === false && v2.refused === true && v2.error === 'op_has_no_projector');
+  }
 }
 
 console.log('R32 — supersede(): cites the sealed @id READ OFF THE DOOR, never composed');

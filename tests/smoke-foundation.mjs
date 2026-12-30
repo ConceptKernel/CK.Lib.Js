@@ -13,7 +13,11 @@ const G = { 'urn:ckp:module:wave': { structuralDigest: 's-wave', copyDigest: 'c-
             'urn:ckp:module:lexicon': { structuralDigest: 's-lex', copyDigest: 'c-lex', asserted: 357, nodeshapes: 6 },
             // R-40: what a ≤0.4.112 door ACTUALLY returns for an absent IRI — a real row holding nothing,
             // minted by the read itself. sha256 of the empty string, measured on the wire 2026-09-12.
-            'urn:ckp:module:mintedempty': { structuralDigest: 'e3b0c44298fc1c14', copyDigest: 'e3b0c44298fc1c14', asserted: 0, nodeshapes: 0 } };
+            'urn:ckp:module:mintedempty': { structuralDigest: 'e3b0c44298fc1c14', copyDigest: 'e3b0c44298fc1c14', asserted: 0, nodeshapes: 0 },
+            // pgCK 0.6.0 says whether the graph is there and makes none. A graph that is not there has no digest.
+            'urn:ckp:module:notthere': { exists: false, asserted: 0, inferred: 0 },
+            'urn:ckp:module:reallyempty': { exists: true, structuralDigest: 'e3b0c44298fc1c14', copyDigest: 'e3b0c44298fc1c14', asserted: 0, nodeshapes: 0 },
+            'urn:ckp:module:nodigest': { exists: true, asserted: 12, nodeshapes: 0 } };
 const grounding = (verb, p) => verb === 'surface.grounding' ? { ok: true, graphs: G[p.iri] ? [{ iri: p.iri, ...G[p.iri] }] : [], verdictAsymmetry: 'unequal structural digests PROVE two graphs differ; equal ones are strong evidence of isomorphism and NOT proof (not RDFC-1.0). Never upgrade ISOMORPHIC_LIKELY to identical.' } : { ok: false, refused: true, sqlstate: '42704', error: 'unknown_affordance' };
 
 console.log('O1 — surface.same(): a labelled two-plane verdict, never a boolean');
@@ -31,6 +35,13 @@ console.log('O1 — surface.same(): a labelled two-plane verdict, never a boolea
   const { e: eR40 } = await attempt(() => k.surface.same('urn:ckp:module:wave', 'urn:ckp:module:mintedempty'));
   ok('R-40 — a zero-assertion row REFUSES a verdict by name, never a proof-shaped DIFFERENT (the door minted it on read)',
      !!eR40 && /R-40/.test(eR40.message) && /asserted:0/.test(eR40.message));
+  const { e: eNot } = await attempt(() => k.surface.same('urn:ckp:module:wave', 'urn:ckp:module:notthere'));
+  ok('exists:false ⇒ it says the graph is not on this door, and does not claim that the question may have made it',
+     !!eNot && /urn:ckp:module:notthere/.test(eNot.message) && /exists:false/.test(eNot.message) && !/R-40|mint|created/.test(eNot.message));
+  const { v: vEmpty, e: eEmpty } = await attempt(() => k.surface.same('urn:ckp:module:wave', 'urn:ckp:module:reallyempty'));
+  ok('exists:true with nothing in it ⇒ an empty graph is a graph: DIFFERENT, with proof', !eEmpty && vEmpty?.verdict === 'DIFFERENT' && vEmpty.proof === true && vEmpty.b.asserted === 0);
+  const { v: vNoD, e: eNoD } = await attempt(() => k.surface.same('urn:ckp:module:nodigest', 'urn:ckp:module:nodigest'));
+  ok('a row without a structural digest THROWS, never DIFFERENT with proof (here a graph against itself)', vNoD === null && /structuralDigest/.test(eNoD?.message ?? ''));
   const { e: e3 } = await attempt(() => k.surface.same('urn:ckp:module:wave'));
   ok('two IRIs are required and have no default', !!e3);
 }

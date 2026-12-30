@@ -141,7 +141,7 @@ verification belongs in the consumer's build gate, offline, against the attested
 
 | path | tier | note |
 |---|---|---|
-| `tests/smoke-*.mjs` | 0 | 15 suites, 372 assertions, fake dispatchers — declared, never a real door. **A fake that encodes the behaviour a door *should* have hides the defect that it does not** — R-40 passed here and failed on the wire |
+| `tests/smoke-*.mjs` | 0 | 16 suites, 488 assertions, fake dispatchers — declared, never a real door (`smoke-connection` runs the real NATS client against a fake socket). **A fake that encodes the behaviour a door *should* have hides the defect that it does not** — R-40 passed here and failed on the wire |
 | `tests/wire/door-confirm.mjs` | 1 | law identity · read-only |
 | `tests/wire/door-suite.mjs` | 2 | grants + reply axis · read-only |
 | `tests/wire/door-beat.mjs` | 3 | the ladder · **destructive**, `CK_BEAT=1` guarded |

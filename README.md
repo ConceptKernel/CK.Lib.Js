@@ -9,7 +9,7 @@ no tables anywhere in this surface.
 ```javascript
 import { CK } from "/cklib/ck.js";
 
-const tasks = await CK.activate("tasks");        // attach. that is the whole setup.
+const tasks = await CK.activate("tasks", { tokenProvider });   // attach. your app owns the token, that is the whole setup.
 
 const t = await tasks.create("Task", { title: "Review the Q3 draft", assignee: "ana" });
 //  → shape-validated, sealed, proof-chained — by the kernel, before it could land
@@ -33,9 +33,9 @@ await tasks.verify(t.id);                        // { verified: true, proof_dige
 | **Write** | `create` `update` `link` `transition` `retire` — validated → sealed → proof-chained → emitted |
 | **Read** | `get` `query` `reach` `snapshot` — named, grantable reads. No query language on this surface, so none to inject |
 | **Prove** | `verify` `provenance` — the digest and the full chain, for any URN, any time |
-| **Govern** | `propose` `vote` `apply` — the schema and verb set evolve by governance, not migration |
+| **Govern** | `propose` `vote` `apply` · what waits (pgCK 0.6.3) `proposals` — the schema and verb set evolve by governance, not migration |
 | **Discover** | `affordances()` — what *this identity* may do *here*. Nothing else is callable |
-| **Adopt** | `adoption.recorded` `dryRun` `adopt` `supersede` — a module's digest is read off the door, never typed; the door's own dry-run and seal verdicts ride on the receipt |
+| **Adopt** | `adoption.recorded` `dryRun` `adopt` `supersede` · by agreement (pgCK 0.6.2) `propose` `proposeDrop` — a module's digest is read off the door, never typed; the door's own dry-run and seal verdicts ride on the receipt |
 
 Every operation compiles to one governed dispatch through one door.
 

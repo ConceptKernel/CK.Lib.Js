@@ -58,7 +58,7 @@ for (const [name, run] of [
     let err = null; await run(k).catch((e) => { err = e; });
     ok(`${name}() throws on a row created by another participant`, !!err);
     ok(`${name}() names the door rule that permits it (CK-DOOR R-33)`, !!err && /R-33/.test(err.message));
-    ok(`${name}() dispatched NO write — only the pre-flight read`, calls.every((c) => c.verb === 'instance.get'));
+    ok(`${name}() dispatched NO write — only reads`, !calls.some((c) => c.verb === `instance.${name}`));
   } catch (e) { ok(`${name} foreign-row guard (threw: ${e.message})`, false); }
 }
 
@@ -113,6 +113,54 @@ try {
   ok('the message names the attribution rewrite', !!err && /createdBy/.test(err.message));
   ok('the message names the escape hatch', !!err && /crossOwner/.test(err.message));
 } catch (e) { ok(`guard honesty text (threw: ${e.message})`, false); }
+
+// Issue #21 part 1. From pgCK 0.5.3 the AUTHOR of a record is the workspace; the chat is a label on
+// the login. From 0.5.6 the door itself decides who may change a record and says so in its registry.
+const WS = 'local-0123456789abcdef-notes', CHAT2 = `${WS}_chat-2`;
+const door = ({ by, identity = null, codes = [], refusalsFail = false }) => (verb) => ({
+  'instance.get': rowBy(by),
+  'authority.mine': { ok: true, ...(identity ? { you: { identity } } : {}) },
+  'surface.refusals': refusalsFail ? { ok: false, refused: true, sqlstate: '42704', error: 'unknown_affordance' }
+    : { ok: true, refusals: codes.map((code) => ({ code })) },
+}[verb] ?? { ok: true, id: 'r', verified: true });
+const attempt = async (reply, act = (k) => k.update('r', { text: 'x' }), opts = { sub: CHAT2 }) => {
+  const { k, calls } = mkKernel(reply, opts);
+  let err = null; const w = await act(k).catch((e) => { err = e; });
+  return { w, err, k, calls, wrote: calls.some((c) => /^instance\.(update|retire|transition)$/.test(c.verb)) };
+};
+
+console.log('#21 — a second chat may change what its own workspace made');
+for (const [name, act] of [
+  ['update', (k) => k.update('r', { text: 'x' })], ['retire', (k) => k.retire('r', 'why')], ['transition', (k) => k.transition('r', 'done')],
+]) {
+  const r = await attempt(door({ by: `urn:ckp:participant:${WS}`, identity: `urn:ckp:participant:${WS}` }), act);
+  ok(`${name}() goes to the door`, !r.err && r.wrote);
+}
+{
+  const r = await attempt(door({ by: 'urn:ckp:participant:local-0123456789abcdef-notes2', identity: `urn:ckp:participant:${WS}` }));
+  ok('NEGATIVE CONTROL — another workspace of the same computer is still stopped (R24)', r.err?.localGuard === 'R24' && !r.wrote);
+}
+
+console.log('#21 — where the door judges, this client does not');
+{
+  const foreign = { by: OTHER, identity: `urn:ckp:participant:${WS}` };
+  const refusal = { ok: false, refused: true, error: 'not_your_record', sqlstate: '42501', kernel: 'other-workspace' };
+  const judging = door({ ...foreign, codes: ['not_your_record'] });
+  const r = await attempt((verb) => (verb === 'instance.update' ? refusal : judging(verb)));
+  ok("the door's refusal is returned, not a local guess", !r.err && r.w?.refused === true && r.w.kernel === 'other-workspace');
+  const { k, calls } = mkKernel(judging, { sub: CHAT2 });
+  await k.update('r', { text: 'x' }).catch(() => {}); await k.update('r', { text: 'y' }).catch(() => {});
+  ok('the registry is read once per handle', calls.filter((c) => c.verb === 'surface.refusals').length === 1);
+  const silent = await attempt(door({ ...foreign, codes: ['role_required'] }));
+  ok('NEGATIVE CONTROL — a registry without the code keeps the guard', silent.err?.localGuard === 'R24' && !silent.wrote);
+  const old = await attempt(door({ ...foreign, refusalsFail: true }));
+  ok('NEGATIVE CONTROL — a door that has no registry keeps the guard', old.err?.localGuard === 'R24' && !old.wrote);
+}
+{
+  const { k, calls } = mkKernel((verb) => (verb === 'instance.get' ? rowBy('urn:ckp:participant:' + MINE) : { ok: true, id: 'r' }));
+  await k.update('r', { text: 'x' });
+  ok('my own row costs no extra read', calls.map((c) => c.verb).join() === 'instance.get,instance.update');
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -53,8 +53,8 @@ console.log('O1 — surface.same(): a labelled two-plane verdict, read off the d
      !e1 && typeof self?.method?.structuralDigest === 'string' && typeof self?.method?.copyDigest === 'string');
 
   const g = await attempt(() => k.surface.grounding({ iri: WAVE }));
-  const haveModules = !g.e && Array.isArray(g.v?.graphs) && g.v.graphs.some((x) => x?.iri === WAVE);
-  if (!haveModules) skipped('V6', 'two distinct graphs ⇒ DIFFERENT is PROOF', `${WAVE} answers no row on this door`);
+  const haveModules = !g.e && Array.isArray(g.v?.graphs) && g.v.graphs.some((x) => x?.iri === WAVE && x.exists !== false);
+  if (!haveModules) skipped('V6', 'two distinct graphs ⇒ DIFFERENT is PROOF', `${WAVE} is not on this door`);
   else {
     const { v: d, e } = await attempt(() => k.surface.same(WAVE, LEX));
     ok('V6', 'two distinct module graphs ⇒ DIFFERENT, and DIFFERENT is PROOF',
@@ -62,14 +62,14 @@ console.log('O1 — surface.same(): a labelled two-plane verdict, read off the d
        e ? e.message.slice(0, 90) : `${short(d.a.structuralDigest)} vs ${short(d.b.structuralDigest)}`);
   }
 
-  // Two honest outcomes, and the door decides which: a door that reports absence AS absence answers
-  // no row ("nothing to compare"); a door at ≤0.4.112 MINTS the graph on this very read and answers a
-  // zero-assertion row, which the client refuses by name (R-40). A VERDICT is the one wrong answer.
+  // The door decides which honest outcome this is: from pgCK 0.6.0 it says exists:false; one before that
+  // MINTS the graph on this very read and answers a zero-assertion row, which the client refuses by name
+  // (R-40). A VERDICT is the one wrong answer.
   const { e: e3 } = await attempt(() => k.surface.same(CORE, `urn:ckp:module:doesnotexist-${Date.now()}`));
-  ok('V7', 'NEGATIVE CONTROL — an absent graph never yields a verdict (no row, or R-40 refusal)',
-     !!e3 && /no row|R-40/.test(e3.message),
+  ok('V7', 'NEGATIVE CONTROL — an absent graph never yields a verdict (exists:false, no row, or R-40 refusal)',
+     !!e3 && /exists:false|no row|R-40/.test(e3.message),
      !e3 ? 'RETURNED A VERDICT — proof-shaped claim about a graph that did not exist'
-         : (/R-40/.test(e3.message) ? 'R-40 refusal — THIS DOOR MINTED THE GRAPH ON READ' : 'no row — door reports absence as absence'));
+         : (/R-40/.test(e3.message) ? 'R-40 refusal — THIS DOOR MINTED THE GRAPH ON READ' : 'the door reports absence as absence'));
 }
 
 console.log('R-30 — the refusal registry: digest is the cache key, count is informational');
