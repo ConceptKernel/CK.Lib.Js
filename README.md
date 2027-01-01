@@ -66,6 +66,19 @@ NATS-over-WebSocket with JWT auth, fully vendored — zero dependencies, zero CD
 air-gapped. Replies are *published*, not request-reply, which is why several parties observe one
 working surface live rather than each polling their own copy.
 
+The door keeps the order of calls per login, not per page. From pgCK 0.6.0 a read overtakes the writes of other logins, but it
+waits for the writes sent before it under its own. So with two tabs open under one login, the tab that only shows something
+waits while the other one writes. From pgCK 0.6.5 a tab that has a name waits only for itself:
+
+```javascript
+let tab = sessionStorage.getItem("tab");                 // the same after a reload of the page
+if (!tab) sessionStorage.setItem("tab", tab = crypto.randomUUID());
+const k = await CK.activate("my-kernel", { tokenProvider, client: tab });
+```
+
+Keep the name across a reload, as here. With a new one each time, a page that is reloaded right after a save could be shown the
+record as it was before.
+
 Transport, cache and facade are separable if you need them:
 
 ```javascript
@@ -73,6 +86,9 @@ import { CK }       from "/cklib/ck.js";                  // the surface above
 import { CKClient } from "/cklib/ck-client.js";           // transport only (advanced)
 import { CKStore }  from "/cklib/ck-store.js";            // typed cache only (advanced)
 ```
+
+To load a second version in a process that is already running, give it a folder of its own. `ck.js` imports the other files by
+their plain names, so `ck.js?v=2` in the same place loads a new `ck.js` and keeps the old `ck-store.js` and `ck-client.js`.
 
 ## Repository
 

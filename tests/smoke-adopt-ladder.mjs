@@ -22,7 +22,7 @@ const attempt = async (fn) => { try { return { v: await fn(), e: null }; } catch
 /** A fake 0.4.112 door. `placed` = modules with a loader record (null record = pgRDF#120);
  *  `graphed` = projects that hold graphs; `rows` = this seat's adoption.check rows. */
 const door = ({ state = 'germinated', epoch = 3, placed = { [WAVE]: FIX_REC }, graphed = ['urn:ckp:project:ck-lib-js'],
-                rows = [], sealOk = true, checkFault = false, referenceBand = true, engine = null, refusal = null, change = null } = {}) => {
+                rows = [], sealOk = true, checkFault = false, referenceBand = true, engine = null, refusal = null, change = null, checkEpoch, available } = {}) => {
   const calls = [];
   const ref = (b) => {
     if (!referenceBand || b.type !== `${CORE}Adoption`) return {};
@@ -52,7 +52,7 @@ const door = ({ state = 'germinated', epoch = 3, placed = { [WAVE]: FIX_REC }, g
         case 'instance.validate': { const v = shacl(payload); return { ok: true, conforms: v.length === 0, violations: v, warnings: [], ...ref(payload) }; }
         case 'adoption.check':
           if (checkFault && sealedIds) throw new Error('timeout');
-          return { ok: true, drifted: false, modules: rows };
+          return { ok: true, drifted: false, modules: rows, ...(checkEpoch === undefined ? {} : { epoch: checkEpoch }), ...(available === undefined || payload.adopts == null ? {} : { available }) };
         case 'instance.create': {
           if (refusal) return { ok: false, refused: true, sqlstate: '42501', error: `ckp.seal: ${refusal.code} — not yours`, ...refusal };
           if (!sealOk) return { ok: false, refused: true, sqlstate: '22023', error: 'shape_violation' };
@@ -260,6 +260,41 @@ console.log('pgCK 0.6.2 — where the kernel\'s rule needs others to agree, the 
   }
 }
 
+console.log('pgCK 0.6.4 — adoption.check says the epoch, so surface.check is not asked for it');
+{
+  // epoch in surface.check is another number here, so that it shows which reply was read
+  const d = door({ epoch: 99, checkEpoch: 7, rows: [ROW] });
+  const { v, e } = await attempt(() => d.k.adoption.adopt({ adopts: WAVE }));
+  ok('adopt() seals with that epoch and never asks surface.check', !e && v?.ok === true && d.payloads('instance.create')[0].intoEpoch === 7 && !d.verbs().includes('surface.check'));
+  const zero = door({ epoch: 99, checkEpoch: 0 });
+  const { v: z } = await attempt(() => zero.k.adoption.dryRun({ adopts: WAVE }));
+  ok('0 is an epoch too, not a missing one', z?.body?.intoEpoch === 0 && z.seat.epoch === 0 && !zero.verbs().includes('surface.check'));
+  for (const [name, checkEpoch] of [['a door that does not send it', undefined], ['one that sends null', null]]) {
+    const old = door({ epoch: 3, checkEpoch });
+    const { v: o } = await attempt(() => old.k.adoption.dryRun({ adopts: WAVE }));
+    ok(`NEGATIVE CONTROL — ${name}: surface.check is asked, once`, o?.body?.intoEpoch === 3 && old.verbs().filter((x) => x === 'surface.check').length === 1);
+  }
+}
+
+console.log('pgCK 0.6.4 — adoption.check {adopts} says the digest of a module that is here: one validate instead of two');
+{
+  const counted = (d) => d.verbs().filter((x) => x === 'instance.validate').length, codes = (v) => v.findings.map((f) => f.code).sort().join();
+  const d = door({ checkEpoch: 7, available: { sourceDigest: FIX_REC, structuralDigest: FIX_SUP } });
+  const { v, e } = await attempt(() => d.k.adoption.adopt({ adopts: WAVE }));
+  ok('adopt() is four calls, and the record has that digest', !e && v?.ok === true && v.digestSource === 'recorded' && d.payloads('instance.create')[0].sourceDigest === FIX_REC && d.verbs().join() === 'adoption.check,instance.validate,instance.create,adoption.check');
+  ok('…and the one validate is of the very record that is sealed', JSON.stringify(d.payloads('instance.validate')[0]) === JSON.stringify(d.payloads('instance.create')[0]));
+  ok('…both times it names the module it asks about', d.payloads('adoption.check').every((p) => p.adopts === WAVE));
+  // the report must be the same as from a door that does not send the field
+  for (const [name, placed, available] of [['a module whose digest was never noted', { [WAVE]: null }, { structuralDigest: FIX_SUP }], ['a module that is not here', {}, null]]) {
+    const now = door({ checkEpoch: 3, placed, available }), before = door({ checkEpoch: 3, placed });
+    const { v: a } = await attempt(() => now.k.adoption.dryRun({ adopts: WAVE })), { v: b } = await attempt(() => before.k.adoption.dryRun({ adopts: WAVE }));
+    ok(`${name}: the same findings as before, with one validate less`, a?.ok === false && codes(a) === codes(b) && JSON.stringify(a.digest) === JSON.stringify(b.digest) && counted(now) === 1 && counted(before) === 2);
+  }
+  const given = door({ checkEpoch: 3, available: { sourceDigest: FIX_REC } });
+  const { v: g } = await attempt(() => given.k.adoption.dryRun({ adopts: WAVE, sourceDigest: FIX_SUP }));
+  ok('a digest that is given is still judged by the door, not by this client', codes(g).includes('digest_disagrees') && counted(given) === 1);
+}
+
 console.log('pgCK 0.6.2 — propose() and proposeDrop(): a module by agreement (claim adopt-or-propose)');
 {
   // The ops, their fields and the reply are those of pgCK 0.6.2, tried on pgCK's test door on 2026-12-30.
@@ -269,7 +304,7 @@ console.log('pgCK 0.6.2 — propose() and proposeDrop(): a module by agreement (
   {
     const d = door({ change: reply('pending', { label: 'Wave', types: 6 }) });
     const { v, e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
-    ok('it proposes adopt_module with the digest the door recorded, and nothing else', !e && only(d).length === 1 && JSON.stringify(only(d)[0]) === JSON.stringify({ op: 'adopt_module', detail: { adopts: WAVE, sourceDigest: FIX_REC } }));
+    ok('it is one call, adopt_module with the name of the module: the door finds the digest itself', !e && JSON.stringify(d.calls) === JSON.stringify([{ verb: 'kernel.propose_change', payload: { op: 'adopt_module', detail: { adopts: WAVE } } }]) && v.digestSource === 'recorded');
     ok('no plain record is made', !d.verbs().includes('instance.create'));
     ok('a proposal that waits says so: the door\'s state, its agreement and what it told about the module, whole', v?.ok === true && v.state === 'pending' && v.agreement?.rule === 'human' && v.label === 'Wave' && v.types === 6 && v.iri === PID);
     ok('…and nothing about it reads as a module that can be loaded', v?.check === null && v.checkError === null && v.id === undefined);
@@ -277,7 +312,7 @@ console.log('pgCK 0.6.2 — propose() and proposeDrop(): a module by agreement (
   {
     const d = door({ rows: [{ ...ROW, adoption: NEW }], change: reply('applied', { applied: { adoption: NEW, replaced: [] }, epoch: 4 }) });
     const { v } = await attempt(() => d.k.adoption.propose({ adopts: WAVE }));
-    ok('one that settles at once is confirmed like adopt(): digest, loads and verdict from adoption.check', v?.state === 'applied' && v.applied?.adoption === NEW && v.check?.verdict === 'verified' && v.check.adoption === NEW && d.verbs().lastIndexOf('adoption.check') > d.verbs().indexOf('kernel.propose_change'));
+    ok('one that settles at once is confirmed like adopt(): digest, loads and verdict from adoption.check', v?.state === 'applied' && v.applied?.adoption === NEW && v.check?.verdict === 'verified' && v.check.adoption === NEW && d.verbs().join() === 'kernel.propose_change,adoption.check');
   }
   {
     const d = door({ checkFault: true, change: reply('applied', { applied: { adoption: NEW, replaced: [] } }) });
@@ -287,20 +322,26 @@ console.log('pgCK 0.6.2 — propose() and proposeDrop(): a module by agreement (
   }
   {
     const d = door({ change: reply('pending') });
-    await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: 'adoption-1' }));
-    ok('replaces: the @id is read from the door and sent as it stands there', only(d)[0]?.detail.replaces === OLD && d.verbs().includes('instance.get'));
-    const { e } = await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: 'nope' }));
-    ok('…one the door does not know is its refusal, and nothing is proposed', e?.refused === true && e.sqlstate === '42704' && only(d).length === 1);
-    const { e: e2 } = await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: WAVE }));
-    ok('…and a module name in its place is refused here, by name', e2?.localGuard === 'R32' && only(d).length === 1);
+    for (const id of ['adoption-1', 'urn:ckp:instance:adoption-1', OLD]) await attempt(() => d.k.adoption.propose({ adopts: WAVE, replaces: id }));
+    ok('replaces goes to the door as it was given, without a read before it: the door finds the @id', only(d).map((p) => p.detail.replaces).join() === `adoption-1,urn:ckp:instance:adoption-1,${OLD}` && d.calls.length === 3);
+    const no = door({ change: () => ({ ok: false, refused: true, sqlstate: '42704', error: 'unknown_instance', code: 'unknown_instance' }) });
+    const { v, e } = await attempt(() => no.k.adoption.propose({ adopts: WAVE, replaces: WAVE }));
+    ok('…and a module name in its place is refused by the door, whole', !e && v?.ok === false && v.code === 'unknown_instance' && no.calls.length === 1);
   }
   {
-    const d = door({ placed: {}, change: reply('pending') });
-    const { e } = await attempt(() => d.k.adoption.propose({ adopts: 'urn:ckp:module:doesnotexist' }));
-    ok('the same check as adopt(): a module that is not there is not proposed', e?.localGuard === 'R25' && /^propose:/.test(e.message) && only(d).length === 0);
-    const w = door({ change: reply('pending') });
-    const { e: e2 } = await attempt(() => w.k.adoption.propose({ adopts: WAVE, sourceDigest: FIX_SUP }));
-    ok('…and neither is a digest the door\'s record contradicts', e2?.findings?.some((f) => f.code === 'digest_disagrees') && only(w).length === 0);
+    // the refusals of pgCK 0.6.2 for a module: they come back whole, are not thrown, and nothing else is asked before or after
+    for (const [name, no, args] of [
+      ['a module that is not there', { error: 'unknown_module', code: 'unknown_module', sqlstate: '42704', module: 'urn:ckp:module:doesnotexist', hint: 'no module is here' }, { adopts: 'urn:ckp:module:doesnotexist' }],
+      ['a digest of another file', { error: 'digest_mismatch', code: 'digest_mismatch', sqlstate: '55000', module: WAVE, param: 'sourceDigest', given: FIX_SUP, here: FIX_REC }, { adopts: WAVE, sourceDigest: FIX_SUP }],
+      ['a module whose digest was never noted', { error: 'missing_param', code: 'missing_param', sqlstate: '22004', param: 'sourceDigest' }, { adopts: WAVE }],
+    ]) {
+      const d = door({ change: () => ({ ok: false, refused: true, op: 'adopt_module', ...no }) });
+      const { v, e } = await attempt(() => d.k.adoption.propose(args));
+      ok(`${name}: the door says so, and its refusal comes back whole`, !e && v?.ok === false && v.refused === true && Object.keys(no).every((f) => v[f] === no[f]) && d.verbs().join() === 'kernel.propose_change');
+    }
+    const d = door({ change: reply('pending') });
+    const { v } = await attempt(() => d.k.adoption.propose({ adopts: WAVE, sourceDigest: FIX_SUP }));
+    ok('a digest that is given goes to the door as it is, and the receipt says that it was given', JSON.stringify(only(d)[0]?.detail) === JSON.stringify({ adopts: WAVE, sourceDigest: FIX_SUP }) && v?.digestSource === 'supplied');
   }
   {
     const d = door({ refusal: { code: 'needs_agreement', kernel: 'ck-lib-js', agreement: 'human', op: 'adopt_module', detail: { adopts: WAVE } }, change: reply('pending') });

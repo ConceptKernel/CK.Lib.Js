@@ -206,5 +206,31 @@ console.log('ck-client.js — it holds no password and no refresh token');
   }
 }
 
+console.log('ck-client.js — `client` names a page, so the door need not make it wait for another one of the same login');
+{
+  const heads = () => door.raw.split('HPUB ').slice(1).map((m) => m.split('\r\n\r\n')[0]);     // the headers of each call
+  const call = async (c) => { const n = door.published.length; c.dispatch('affordances', 'ckp://Kernel#demo', {}).catch(() => {}); await until(() => door.published.length > n); };
+  reset(jwt('me'));
+  const named = mk({ client: 'tab-1', tokenProvider: async () => jwt('me') });
+  await named.connect(); await call(named);
+  door.live[0].end(); await until(() => door.shown.length === 2 && named.isConnected);
+  await call(named);
+  ok('its name goes with every call, also after the line was lost', heads().length === 2 && heads().every((h) => /^Ck-Client: tab-1$/m.test(h.replace(/\r/g, ''))));
+  await named.disconnect();
+
+  reset(jwt('me'));
+  const plain = mk({ tokenProvider: async () => jwt('me') });
+  await plain.connect(); await call(plain);
+  ok('without a name none is made up: the door keeps the order of the whole login', heads().length === 1 && !/Ck-Client/i.test(heads()[0]));
+  ok('…and no random id goes out under another name', !/X-Kernel-ID/i.test(heads()[0]));
+  await plain.disconnect();
+
+  const refused = (client) => { try { mk({ client }); return ''; } catch (e) { return e.message; } };
+  // null is what sessionStorage gives for a name nobody stored; the door takes one that is too long for none
+  for (const [what, v] of [['null', null], ['an empty one', ''], ['a number', 7], ['one with a space', 'tab 1'], ['one with a line break', 'a\r\nTrace-Id: x'], ['one of 129 characters', 'x'.repeat(129)]])
+    ok(`a name that would not count is refused at once: ${what}`, /`client`/.test(refused(v)));
+  ok('CONTROL — 128 characters are a name, and undefined is none given', refused('x'.repeat(128)) === '' && refused(undefined) === '');
+}
+
 console.log(`\n${fail === 0 ? '✅ PASS' : '❌ FAIL'} — ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

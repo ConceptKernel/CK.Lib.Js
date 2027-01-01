@@ -19,7 +19,7 @@ import CKStore from './ck-store.js';
 // unverifiable — including ck_doctor's, which reported "1.5.10" on the same line as the v1.5.11 digest
 // it had just computed. A label that lives beside the bytes drifts from them; one that lives IN the
 // bytes cannot. Pinned to package.json by tests/smoke-ck-client.mjs, so the two can never disagree.
-export const VERSION = '1.7.0';
+export const VERSION = '1.8.0';
 const CORE_NS = 'https://conceptkernel.org/ontology/v3.11/core#';   // v3.12 root keeps the v3.11 core ns (measured in core.ttl)
 
 /** Normalize a kernel name or URN to the canonical `ckp://Kernel#<Name>` form. */
@@ -104,6 +104,9 @@ const REPLY_FIELD = {
   'instance.reach': 'reached', 'concept.match': 'candidates',
   'instance.snapshot': 'instances',
 };
+// Their rows name records ({id, type} · {id, label, rank}) and do not hold them. In the cache such a row
+// would be what get() hands out for the record, so these replies are not put there.
+const NAMES_ONLY = new Set(['instance.snapshot', 'concept.match']);
 
 /** pgCK 0.4.8 read rows are envelopes (`{id,type,body,…}` from list/get) or `{id,body}` (T1 query);
  *  flatten each to a typed instance `{'@id', …body}` so the cache keys on @id and body fields surface flat. */
@@ -336,7 +339,7 @@ export class ConceptKernel {
   async do(verb, payload = {}, opts = {}) {
     this._assertOpen();
     const reply = normalizeReply(verb, await this._transport.dispatch(verb, this.kernelUrn, payload, opts));
-    if (reply && reply.result != null) this._store.ingest(reply);
+    if (reply && reply.result != null && !NAMES_ONLY.has(verb)) this._store.ingest(reply);
     return reply;
   }
 
@@ -611,12 +614,13 @@ export class ConceptKernel {
         return { module: adopts, moduleResolves: r.reference.moduleResolves ?? null,
                  sourceRecorded: r.reference.sourceRecorded ?? null, reference: r.reference };
       },
-      /** v1.6.5 (R25.3): the seat's ADOPTION ROW for one module — `adoption.check`, filtered
-       *  client-side because the verb is payload-blind (R-35). Null before this seat adopts it.
+      /** v1.6.5 (R25.3): the seat's ADOPTION ROW for one module — `adoption.check` for that
+       *  module. Doors before pgCK 0.6.1 answer every module whatever they are asked (R-35), so the row is
+       *  still picked out here. Null before this seat adopts it.
        *  Carries what the reference band does not: `sourceLoads`, `drifted`, both pin planes. */
       row: async (adopts) => {
         if (!adopts) throw new Error('adoption.row: `adopts` (the module graph IRI) is required and has no default');
-        const r = await this.adoption.check();
+        const r = await this.adoption.check({ adopts });          // older doors answer every module all the same
         const rows = Array.isArray(r?.modules) ? r.modules : [];
         return rows.find((m) => m && m.module === adopts) ?? null;
       },
@@ -689,8 +693,8 @@ export class ConceptKernel {
    *
    *  R25.2 — THE DIGEST RULE, in order: a malformed value refuses before any I/O; a supplied value
    *  is validated as-composed and the door's sourceDigestMatch decides (false ⇒ refuse naming the
-   *  record; `transcribed:true` does NOT override a record); no value ⇒ ONE probe read of the
-   *  loader record (recorded()) derives it, and the composed body is validated again so the PRE
+   *  record; `transcribed:true` does NOT override a record); no value ⇒ the loader record
+   *  derives it, read off adoption.check (`available`, pgCK 0.6.4) or with ONE probe (recorded()), and the composed body is validated again so the PRE
    *  verdict is on the exact bytes that will be sealed; no record ⇒ stop by name — the ONLY way
    *  past is a value the caller spells as transcribed. Derivation, not a failover (SPEC §0.5.1). */
   async _adoptionDryRun({ adopts, sourceDigest = null, transcribed = false } = {}) {
@@ -704,10 +708,13 @@ export class ConceptKernel {
       return { ok: false, findings, body: null, seat: null, reference: null, warnings: null, conforms: null, violations: null, row: null, digest };
     }
     // Reads — each through its facade: a wire REFUSAL throws verbatim; no finding stands in for one.
-    const seatR = await this.surface.check();
+    const mine  = await this.adoption.check({ adopts });
+    const row   = (Array.isArray(mine?.modules) ? mine.modules : []).find((m) => m && m.module === adopts) ?? null;
+    // The record names the epoch. pgCK 0.6.4 says it in the reply just read; before that only surface.check has it, which on a
+    // full door takes longer than everything else here together.
+    const seatR = mine?.epoch != null ? mine : await this.surface.check();
     const seat  = { kernel: seatR?.kernel ?? this.name, state: seatR?.state ?? null, epoch: seatR?.epoch ?? null,
                     intoProject: `urn:ckp:project:${this.name}` };
-    const row   = await this.adoption.row(adopts);
     const base  = { type: `${CORE_NS}Adoption`, adopts, intoProject: seat.intoProject, intoEpoch: seat.epoch };
     let pre;
     if (digest.supplied != null) {
@@ -717,8 +724,10 @@ export class ConceptKernel {
       else if (ref && ref.sourceDigestMatch === false) { digest.agrees = false; }
       else if (transcribed === true)                   { digest.derived = digest.supplied; digest.source = 'transcribed'; }
     } else {
-      const rec = await this.adoption.recorded(adopts);
-      if (rec.sourceRecorded) { digest.derived = rec.sourceRecorded; digest.source = 'recorded'; }
+      // pgCK 0.6.4 says in that same reply what is here under this name (`available`, null for nothing). Where the field is
+      // missing, by an older door or for a module that is adopted already, the record is read with a validate of its own.
+      const noted = mine?.available !== undefined ? mine.available?.sourceDigest : (await this.adoption.recorded(adopts)).sourceRecorded;
+      if (noted) { digest.derived = noted; digest.source = 'recorded'; }
       pre = await this.validate(digest.derived ? { ...base, sourceDigest: digest.derived } : base);
     }
     const ref = pre?.reference ?? null;
@@ -769,27 +778,23 @@ export class ConceptKernel {
    *  writeResult (T-D2) and attempts no confirmation. R27.2 — a confirmation that cannot run
    *  NEVER hides a seal that landed: the receipt keeps the id and carries check:null + checkError. */
   async _adopt(opts = {}) {
-    const dry = await this._soundAdoption('adopt', opts,
-      ' The door would have SEALED it (adoption.check reports and does not gate — CK-DOOR R-26, deliberate); ' +
-      'this client is the gate the substrate deliberately is not (CK-DOOR R-36).');
+    const dry = await this._adoptionDryRun(opts);
+    // `door_refuses` does not stop it: that verdict is the door's, so the call is sent and its refusal comes back as it is
+    // (claim adopt-or-propose).
+    const refuse = dry.findings.filter((x) => x.severity === 'refuse' && x.code !== 'door_refuses');
+    if (refuse.length) {
+      const e = new Error(`adopt: refusing to originate an Adoption of ${opts.adopts} — ` + refuse.map((x) => `[${x.code}] ${x.message}`).join(' · ') +
+        ' The door would have SEALED it (adoption.check reports and does not gate — CK-DOOR R-26, deliberate); ' +
+        'this client is the gate the substrate deliberately is not (CK-DOOR R-36).');
+      e.refused = false; e.sqlstate = null; e.localGuard = 'R25'; e.findings = dry.findings; e.dryRun = dry;
+      throw e;
+    }
     const w = writeResult(await this.do(OP_VERB.create, dry.body));
     if (!w.ok) return w;                                        // T-D2: verdict-shaped, no confirmation
     Object.assign(w, { digestSource: dry.digest.source, dryRun: dry });
     await this._confirmAdoption(w, opts.adopts, `the seal LANDED (id ${w.id})`);
     if (w.id) this._store.ingest({ '@id': w.id, '@type': dry.body.type, ...dry.body });
     return makeRef(this, w);
-  }
-
-  /** The dry run, and a LOCAL throw on its refuse findings. `door_refuses` is not one of them: that verdict is the
-   *  door's, so the call is sent and its refusal comes back as it is (claim adopt-or-propose). */
-  async _soundAdoption(op, opts, tail = '') {
-    const dry = await this._adoptionDryRun(opts);
-    const refuse = dry.findings.filter((x) => x.severity === 'refuse' && x.code !== 'door_refuses');
-    if (!refuse.length) return dry;
-    const e = new Error(`${op}: refusing to originate an Adoption of ${opts.adopts} — ` +
-      refuse.map((x) => `[${x.code}] ${x.message}`).join(' · ') + tail);
-    e.refused = false; e.sqlstate = null; e.localGuard = 'R25'; e.findings = dry.findings; e.dryRun = dry;
-    throw e;
   }
 
   /** The adoption.check row of a module just adopted, and its verdict, onto the receipt `w`. R27.2: if it cannot
@@ -820,23 +825,23 @@ export class ConceptKernel {
     return r?.ok === true ? { ...r, iri: r.proposal_iri ?? null } : writeResult(r);
   }
 
-  /** pgCK 0.6.2 (claims adopt-or-propose, module-needs-agreement): adopt a module BY AGREEMENT. The same dry run as
-   *  adopt(), then op adopt_module with the digest it derived. A changed module takes the place of its own earlier
-   *  adoption by itself; `replaces` is for one of ANOTHER name that goes in the same step. `reason` is why, for those
-   *  who have to agree.
+  /** pgCK 0.6.2 (claims adopt-or-propose, module-needs-agreement): adopt a module BY AGREEMENT, in one call. The door
+   *  finds the module and its digest and tries the change out before it asks anybody, so nothing is checked here first:
+   *  its reply says what the module brings (`shows`, `detail.module`), and a refusal comes back whole. dryRun() is there
+   *  for whoever wants to look before proposing. `sourceDigest` is needed only where the door noted none (missing_param).
+   *  A changed module takes the place of its own earlier adoption by itself; `replaces` is the adoption of ANOTHER one that
+   *  goes in the same step; the door takes its @id or its plain id. `reason` is why, for those who have to agree.
    *  Read `state`: `applied` is in force and confirmed like adopt() (`check`), `pending` waits for others, so there is
    *  nothing to load yet and `check` is null. */
-  async _proposeAdoption({ replaces = null, reason = null, ...opts } = {}) {
-    if (!opts.adopts) throw new Error('adoption.propose: `adopts` (the module graph IRI, e.g. urn:ckp:module:wave) is required and has no default');
-    const old = replaces == null ? null : await this._sealedAdoptionId('adoption.propose', replaces);
-    const dry = await this._soundAdoption('propose', opts);
-    const v = await this._proposal('adopt_module', { adopts: opts.adopts, sourceDigest: dry.body.sourceDigest, ...(old ? { replaces: old } : {}) }, reason);
+  async _proposeAdoption({ adopts, sourceDigest = null, replaces = null, reason = null } = {}) {
+    if (!adopts) throw new Error('adoption.propose: `adopts` (the module graph IRI, e.g. urn:ckp:module:wave) is required and has no default');
+    const v = await this._proposal('adopt_module', { adopts, ...(sourceDigest == null ? {} : { sourceDigest }), ...(replaces == null ? {} : { replaces }) }, reason);
     if (!v.ok) return v;
-    Object.assign(v, { digestSource: dry.digest.source, dryRun: dry, check: null, checkError: null });
-    return v.state === 'applied' ? this._confirmAdoption(v, opts.adopts, `the change LANDED (${v.applied?.adoption ?? v.iri})`) : v;
+    Object.assign(v, { digestSource: sourceDigest == null ? 'recorded' : 'supplied', check: null, checkError: null });
+    return v.state === 'applied' ? this._confirmAdoption(v, adopts, `the change LANDED (${v.applied?.adoption ?? v.iri})`) : v;
   }
 
-  /** The sealed @id of an Adoption, read off the door; supersede() and propose({replaces}) cite it. */
+  /** The sealed @id of an Adoption, read off the door; supersede() cites it. */
   async _sealedAdoptionId(op, adoptionId) {
     this._assertOpen();
     if (!adoptionId) throw new Error(`${op}: the Adoption's sealed @id (the receipt's .urn / .id) is required and has no default`);
@@ -900,6 +905,7 @@ export class ConceptKernel {
     if (opts.crossOwner === true) return;                       // R24.3 — explicit, per-call
     const sub = this._transport?.auth?.claims?.sub ?? this._transport?.auth?.userId ?? null;
     if (!sub || id == null) return;                             // cannot know → stand down
+    if (await this._doorJudgesRecords()) return;                // asked first: then the write is sent whoever made the row
     let row = null;
     try { row = await this.get(id); } catch { return; }         // refused/faulted → stand down
     if (!row) return;
@@ -908,12 +914,10 @@ export class ConceptKernel {
     if (!by) return;                                            // unstamped → stand down
     const mine = by === `urn:ckp:participant:${sub}` || String(by).endsWith(sub);
     if (mine) return;
-    // Not this login's row. Two questions for the door, asked only now: who am I to it (a chat of a
-    // workspace signs in under a longer name than the one that goes into `createdBy`), and does it
-    // judge this write itself?
+    // Not this login's row. Who am I to the door? A chat of a workspace signs in under a longer name
+    // than the one that goes into `createdBy`.
     const me = await this.do('authority.mine', {}).catch(() => null);
     if (me?.you?.identity && me.you.identity === by) return;
-    if (await this._doorJudgesRecords()) return;
     // R24.4 — a LOCAL refusal. It is not dressed as a wire verdict: refused:false, sqlstate:null,
     // no `reply`, because no server refused this. The client declined to send.
     const e = new Error(
@@ -926,15 +930,14 @@ export class ConceptKernel {
   }
 
   /** #21 — does this door itself decide who may change a record? Its refusal registry says so by
-   *  naming the refusal. Read once per handle; a registry that cannot be read is not an answer, so
-   *  it is not remembered and the caller keeps its guard. */
+   *  naming the refusal. Read once per handle, also when several writes start together; a registry
+   *  that cannot be read is not an answer, so it is asked again and the caller keeps its guard. */
   async _doorJudgesRecords() {
-    if (this._judgesRecords === undefined) {
-      const r = await this.surface.refusals().catch(() => null);
-      if (!Array.isArray(r?.refusals)) return false;
-      this._judgesRecords = r.refusals.some((x) => x?.code === 'not_your_record');
-    }
-    return this._judgesRecords;
+    const asked = this._judgesRecords ??= this.surface.refusals().then(
+      (r) => (Array.isArray(r?.refusals) ? r.refusals.some((x) => x?.code === 'not_your_record') : null), () => null);
+    const says = await asked;
+    if (says === null && this._judgesRecords === asked) this._judgesRecords = undefined;
+    return says === true;
   }
 
   // ── Named conveniences (sugar over `do`, mapped via OP_VERB) ────────────────
@@ -992,7 +995,23 @@ export class ConceptKernel {
   // a refusal rendered as verdict-unknown / a raw body / an empty array respectively.
   async verify(id) { const r = await this.do(OP_VERB.verify, { id }); if (r && r.ok === false) throw refusalError('verify', r); return { verified: r?.verified ?? null, proof_digest: r?.proof_digest ?? null, seq: r?.seq }; }
   async provenance(id, depth) { const r = await this.do(OP_VERB.provenance, { id, depth }); if (r && r.ok === false) throw refusalError('provenance', r); return r?.result ?? r; }
-  async snapshot(scope) { const r = await this.do(OP_VERB.snapshot, scope ? { scope } : {}); if (r && r.ok === false) throw refusalError('snapshot', r); return r?.result ?? []; }
+  /** Id and type of every record of the DOOR, not of this kernel; needs the permission `snapshot`. From pgCK 0.6.5 the
+   *  list comes in parts to whoever sends `limit`, and `next` is the id to go on after; older doors ignore it and give the
+   *  list whole. A part that fails throws: half a list looks like a whole one. */
+  async snapshot(scope) {
+    if (scope !== undefined) throw new Error('snapshot: takes no scope, the door gives the whole list. Read one type with query().');
+    const all = [], at = { limit: 5000 };                     // the most the door gives at once
+    for (;;) {
+      const r = await this.do(OP_VERB.snapshot, { ...at });
+      if (r && r.ok === false) throw refusalError('snapshot', r);
+      if (!Array.isArray(r?.result)) throw new Error(`snapshot: the door's reply holds no list${at.after ? `, after '${at.after}'` : ''}`);
+      for (const row of r.result) all.push(row);
+      if (r.next == null) return all;
+      if (r.next === at.after) throw new Error(`snapshot: the door gave the same part again, after '${at.after}'`);
+      at.after = r.next;
+      if (at.asOf === undefined && r.asOf !== undefined) at.asOf = r.asOf;
+    }
+  }
   /** TE-4: governed concept.match (pgCK T6, ≥0.4.13) — full-text or token match against the kernel's
    *  declared concept index; returns the `candidates` array (REPLY_FIELD normalised to `.result`).
    *  v1.6.3 (R14.5) HONESTY CAVEAT, unchanged through pgCK 0.4.109 (F-P2-1): concept.match
@@ -1190,7 +1209,10 @@ export const CK = {
     // recut CKClient is constructed (Track T). We import it lazily so this module loads without NATS.
     // The options activate reads itself are taken out first: CKClient refuses what it does not know,
     // so passing them on made every one of them unusable without an injected transport.
+    // `hydrate: false` says what every start does now. `true` cannot be done: a snapshot names the records of
+    // the whole door and holds none of them.
     const { transport: injected, hydrate, discoveryTimeout: deadline, replaceById, dedupBySeq, recentCapacity, ...transportOpts } = opts;
+    if (hydrate) throw new Error("CK.activate: hydrate cannot be true — instance.snapshot returns ids and types, not records. Read what the page shows with query().");
     let transport = injected;
     if (!transport) {
       const mod = await import('./ck-client.js');
@@ -1205,11 +1227,11 @@ export const CK = {
       dispatch: (verb, payload) => transport.dispatch(verb, kernelUrn, payload),
     });
 
-    // #19 — activate's OWN discovery calls (affordances, snapshot) are best-effort and already degrade
-    // to []/skip. But a refused publish on an anonymous connection surfaces as a bare
+    // #19 — activate's OWN discovery call (affordances) is best-effort and already degrades to [].
+    // But a refused publish on an anonymous connection surfaces as a bare
     // 'PERMISSIONS_VIOLATION' with NO subject (measured — the client cannot correlate it to the
-    // pending dispatch), so each call would otherwise wait out the full dispatchTimeout. An anonymous
-    // connection would take 2×dispatchTimeout to hand back a handle it degrades to subscribe-only
+    // pending dispatch), so the call would otherwise wait out the full dispatchTimeout. An anonymous
+    // connection would take that long to hand back a handle it degrades to subscribe-only
     // anyway. `discoveryTimeout` (default 5s) bounds the degrade: a granted substrate answers in ms so
     // it never bites the healthy path; a refused one degrades in seconds, not minutes. The transport's
     // _onProtocolError still surfaces the violation on the `error` channel immediately, so the refusal
@@ -1235,12 +1257,6 @@ export const CK = {
     if (typeof transport.subscribe === 'function') {
       const unsub = transport.subscribe(kernelUrn, (msg) => store.ingest(msg));
       if (typeof unsub === 'function') handle._unsubs.push(unsub);
-    }
-
-    // Hydrate current state when instance.snapshot is reachable + granted (closes F-E client-side).
-    if (hydrate !== false && discoveryTimeout !== 0) {
-      const snap = await withDeadline(handle.snapshot(), []);
-      if (Array.isArray(snap) && snap.length) store.ingest(snap);
     }
 
     return handle;

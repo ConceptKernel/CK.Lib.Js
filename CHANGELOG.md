@@ -2,6 +2,45 @@
 
 All notable changes to CK.Lib.Js are documented here.
 
+## [1.8.0] — 2027-01-01
+
+**Fewer calls, and a page that waits only for itself.** 16 suites, 533 checks, 0 failed. Update from 1.7.0 if you call `get()` after
+`match()` or `snapshot()`: 1.7.0 can hand you the search row instead of the record.
+
+Three things can break an app: `hydrate: true` throws, `snapshot()` throws when it is given a `scope`, and the receipt of
+`adoption.propose()` has no `dryRun` any more.
+
+- **Fewer calls for a write.** `update()`, `retire()` and `transition()` first read a record the page did not have yet, and a chat
+  of a workspace also asked who it is, before every write. Where the door itself decides who may change a record
+  (`not_your_record`, from pgCK 0.5.6) the write was sent whatever the answer, so these reads are gone: one call instead of two
+  or three, after one read of the door's refusals per handle. For a record the page had just made with `create()` it was one call
+  before too. Doors that do not decide it keep the client's guard and its reads.
+- **`adoption.propose()` is one call.** It made four checks of its own first, and the door (pgCK 0.6.2) makes them all when a
+  change is proposed. What was thrown before is now the door's refusal and comes back whole: `unknown_module`,
+  `digest_mismatch`, or `missing_param` where the door noted no digest and you have to give `sourceDigest`. The receipt has no
+  `dryRun` any more, and `digestSource` is `recorded` or, for a digest you gave, `supplied`. `transcribed` is not needed here.
+  `replaces` goes to the door as you give it, a module name there is refused with `unknown_instance`.
+  To look before proposing there is `adoption.dryRun()`. `adoption.adopt()` checks as before.
+- **`adoption.adopt()` is four calls instead of six** on a door with pgCK 0.6.4 or newer, and `adoption.dryRun()`
+  two instead of four. `adoption.check` says the kernel's epoch and the digest of a module that is not adopted yet (`available`)
+  there, so `surface.check` and one of the two validations go. Older doors are asked as before. `seat.state` in the report is
+  `null` where `surface.check` was not needed.
+- **`get()` gives the record after `match()` and `snapshot()` too.** Their rows only name records (`{id, label, rank}` and
+  `{id, type}`), but they were put in the cache, and `get()` then handed out that row and did not ask the door. They are not put
+  there any more.
+- **A page start is one call less.** `CK.activate()` asked for `instance.snapshot` every time. Until pgCK 0.6.3 the door refused it
+  to every page, and it never held the records, only their ids and types. `hydrate: false` is still accepted and says what every
+  start does now. `hydrate: true` throws. To fill the cache, read what the page shows with `query()`.
+- **A page can have a name, and then waits only for itself.** The door keeps the order of all calls of a login, so two tabs of one
+  person wait for each other. The new option `client` goes with every call as the header `Ck-Client`, and from pgCK 0.6.5
+  the order is kept per login and name. Keep the name across a reload of the page; the README shows how. Without
+  the option nothing changes: the library makes no name up. A name the door could not use throws when the client is made. The
+  header `X-Kernel-ID`, a random id that nothing read, is gone.
+- **`snapshot()` collects a list that comes in parts.** Over 1 MB, about 10,000 records, the list never arrived and the call ran into
+  its timeout. From pgCK 0.6.5 the door gives it in parts to whoever asks for them. `snapshot()` asks, and returns them as one list
+  or throws if a part fails. It no longer takes a `scope`, which no door ever read, and throws if it gets one.
+- README: how to load a second version of the library in a running process, and why a tab waits for another one with the same login.
+
 ## [1.7.0] — 2026-12-30
 
 **The app owns the token, and a module can be adopted by agreement.** 16 suites, 488 checks, 0 failed. Update from any

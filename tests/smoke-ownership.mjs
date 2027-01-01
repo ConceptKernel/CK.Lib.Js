@@ -156,10 +156,33 @@ console.log('#21 — where the door judges, this client does not');
   const old = await attempt(door({ ...foreign, refusalsFail: true }));
   ok('NEGATIVE CONTROL — a door that has no registry keeps the guard', old.err?.localGuard === 'R24' && !old.wrote);
 }
+
+console.log('a write sends no reads whose answer changes nothing');
 {
-  const { k, calls } = mkKernel((verb) => (verb === 'instance.get' ? rowBy('urn:ckp:participant:' + MINE) : { ok: true, id: 'r' }));
+  const verbs = (calls) => calls.map((c) => c.verb).join(), mine = `urn:ckp:participant:${WS}`;
+  // where the door judges, the write is sent whoever made the record, so nobody asks who did
+  const { k, calls } = mkKernel(door({ by: mine, identity: mine, codes: ['not_your_record'] }), { sub: CHAT2 });
   await k.update('r', { text: 'x' });
-  ok('my own row costs no extra read', calls.map((c) => c.verb).join() === 'instance.get,instance.update');
+  ok('the first write of a handle reads the registry and nothing else', verbs(calls) === 'surface.refusals,instance.update');
+  calls.length = 0; await k.update('r', { text: 'y' }); await k.retire('r', 'why'); await k.transition('r', 'done');
+  ok('every later one is one call: update, retire, transition', verbs(calls) === 'instance.update,instance.retire,instance.transition');
+
+  const many = mkKernel(door({ by: OTHER, codes: ['not_your_record'] }), { sub: CHAT2 });
+  await Promise.all([1, 2, 3].map((n) => many.k.update('r', { n })));
+  ok('three first writes at once share one read of the registry', many.calls.filter((c) => c.verb === 'surface.refusals').length === 1 && many.calls.length === 4);
+
+  // a registry that could not be read is no answer: it is asked again, and then counts
+  let broken = true; const reply = door({ by: OTHER, codes: ['not_your_record'] });
+  const later = mkKernel((verb) => { if (verb === 'surface.refusals' && broken) throw new Error('timed out'); return reply(verb); }, { sub: CHAT2 });
+  const first = await later.k.update('r', { text: 'x' }).catch((e) => e); broken = false;
+  const second = await later.k.update('r', { text: 'x' }).catch((e) => e);
+  ok('an unreadable registry keeps the guard once, and is asked again', first.localGuard === 'R24' && second.ok === true);
+
+  const plain = mkKernel(door({ by: `urn:ckp:participant:${MINE}`, codes: ['role_required'] }));
+  await plain.k.update('r', { text: 'x' }); await plain.k.update('r', { text: 'y' });
+  ok('NEGATIVE CONTROL — a door that does not judge: the record is read before each write', verbs(plain.calls) === 'surface.refusals,instance.get,instance.update,instance.get,instance.update');
+  const cross = mkKernel(door({ by: OTHER }), { sub: CHAT2 }); await cross.k.update('r', { text: 'x' }, { crossOwner: true });
+  ok('crossOwner: true asks nothing at all', verbs(cross.calls) === 'instance.update');
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

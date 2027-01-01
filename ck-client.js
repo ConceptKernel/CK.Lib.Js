@@ -23,6 +23,9 @@
  *   subscribe              ['event', 'result'] when left out
  *   extraSubjects          further subjects, delivered on 'broadcast'
  *   dispatchTimeout        ms to wait for a reply
+ *   client                 a name for this page, the same after a reload; 1 to 128 visible ASCII characters, no
+ *                          spaces. From pgCK 0.6.5 calls with different names do not wait for each other. Left
+ *                          out, the door keeps the order of all calls of the login
  *   maxReconnectAttempts, reconnectDelay   how often a lost line is dialled again, and the ms before the first
  *                          try; each further wait is twice as long, up to 10 s (10 tries last 75 s)
  *
@@ -61,7 +64,7 @@ function slugKernel(name) {
 
 const KNOWN_OPTIONS = new Set([
     'kernel', 'gov', 'wssEndpoint', 'tokenProvider', 'maxReconnectAttempts', 'reconnectDelay',
-    'subscribe', 'extraSubjects', 'dispatchTimeout',
+    'subscribe', 'extraSubjects', 'dispatchTimeout', 'client',
 ]);
 
 class CKClient {
@@ -79,6 +82,14 @@ class CKClient {
             "CKClient: `kernel` is required and has no default — it selects every subject this " +
             "client touches. Pass the kernel this connection operates as.");
         this.kernel = config.kernel;
+
+        // Never made up: the door orders by login so that a page which asks again on a new connection is not
+        // answered before the write whose reply it lost, and a fresh id would undo that. Checked here because
+        // the door takes a name it cannot use for none, and says nothing.
+        if (config.client !== undefined && !(typeof config.client === 'string' && /^[\x21-\x7e]{1,128}$/.test(config.client))) throw new Error(
+            "CKClient: `client` must be 1 to 128 visible ASCII characters without spaces, the same after a " +
+            "reload of the page. Leave it out to keep the order of the whole login.");
+        this._client = config.client;
 
         // The wire form (see slugKernel above) — used for every NATS subject built below and in
         // dispatch(). `this.kernel` itself stays raw/dotted: it's what callers named, what shows
@@ -575,7 +586,7 @@ class CKClient {
         const h = nats.headers();
         h.set('Nats-Msg-Id', this._id());
         h.set('Trace-Id', traceId);
-        h.set('X-Kernel-ID', this._clientId);
+        if (this._client) h.set('Ck-Client', this._client);
         h.set('X-User-ID', this.auth.userId || 'anonymous');
         h.set('X-Anonymous', String(this.auth.anonymous));
         return h;
@@ -662,7 +673,7 @@ class CKClient {
 if (typeof window !== 'undefined') window.CKClient = CKClient;
 // Self-identifying: the door serves ck-client.js separately, so a consumer may hold this file
 // without ck.js. Pinned equal to ck.js VERSION and package.json by the smoke suite.
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 
 export { CKClient, VERSION, msgpackEncode, msgpackDecode };
 export default CKClient;

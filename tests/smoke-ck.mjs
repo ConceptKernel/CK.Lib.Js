@@ -147,6 +147,65 @@ let threw = false;
 try { await k.create('Task', {}); } catch { threw = true; }
 ok('after close, handle methods throw', threw === true);
 
+// ── the full list of a large door comes in parts (pgCK 0.6.5: after, next, asOf) ────────────
+console.log('snapshot() collects the parts');
+{
+  const ids = ['a', 'b', 'c', 'd', 'e'].map((x) => `ckp://Organ#${x}`), row = (id) => ({ id, type: 'Organ' });
+  const door = (reply) => { const asked = []; return { asked, k: new ConceptKernel('ckp://Kernel#t', { async dispatch(_v, _u, p) { asked.push(p); return reply(p, asked.length); } }, { ingest() {}, get() {}, dispose() {} }, [], {}) }; };
+  // like pgCK 0.6.5: parts only for whoever asks for them, else all in one reply, which is too large here
+  const parts = (p) => { if (p.limit === undefined && p.after === undefined) return { ok: false, error: 'reply_too_large', code: 'reply_too_large', bytes: 1887436, limit: 1048576 }; const from = p.after ? ids.indexOf(p.after) + 1 : 0, some = ids.slice(from, from + 2); return { ok: true, count: some.length, instances: some.map(row), asOf: p.asOf ?? 'T1', ...(from + 2 < ids.length && { next: some.at(-1) }) }; };
+  const told = async (p) => { try { await p; return null; } catch (e) { return e; } };
+
+  const big = door(parts), all = await big.k.snapshot();
+  ok('every part is there, in order and once', JSON.stringify(all.map((r) => r.id ?? r['@id'])) === JSON.stringify(ids));
+  ok('each part is asked for after the last id of the one before', JSON.stringify(big.asked.map((p) => p.after)) === JSON.stringify([undefined, ids[1], ids[3]]));
+  ok('it asks for parts from the first call on', big.asked.every((p) => p.limit === 5000));
+  ok('…and at the time the first part named', JSON.stringify(big.asked.map((p) => p.asOf)) === JSON.stringify([undefined, 'T1', 'T1']));
+
+  const old = door(() => ({ ok: true, count: 2, instances: ids.slice(0, 2).map(row) }));
+  ok('CONTROL — a door that gives it whole is asked once', (await old.k.snapshot()).length === 2 && old.asked.length === 1);
+
+  const broken = door((p, n) => n === 2 ? { ok: false, refused: true, sqlstate: '42501', error: 'snapshot_not_granted' } : parts(p));
+  const why = await told(broken.k.snapshot());
+  ok('a part that fails throws the door\'s own words, and nobody gets half a list', why?.refused === true && why?.reply?.error === 'snapshot_not_granted');
+
+  const stuck = door((p, n) => { if (n > 5) throw new Error('asked without end'); return { ok: true, instances: ids.slice(0, 2).map(row), next: ids[1] }; });
+  ok('a door that gives the same part again is an error, not an endless question', /same part/.test((await told(stuck.k.snapshot()))?.message ?? '') && stuck.asked.length === 2);
+
+  for (const [what, reply] of [['without its list', { ok: true, count: 2 }], ['that is empty', null]]) {
+    const hollow = door((p, n) => n === 2 ? reply : parts(p));
+    ok(`a part ${what} is an error, not the end of the list`, /no list/.test((await told(hollow.k.snapshot()))?.message ?? ''));
+  }
+  ok('CONTROL — a door with no records gives an empty list', JSON.stringify(await door(() => ({ ok: true, count: 0, instances: [] })).k.snapshot()) === '[]');
+
+  const large = door(() => ({ ok: false, error: 'reply_too_large', code: 'reply_too_large', bytes: 1887436, limit: 1048576 }));
+  const e = await told(large.k.snapshot());
+  ok('CONTROL — a reply that is too large is no refusal, and the error carries the code', e?.refused === false && e?.code === 'reply_too_large' && e?.reply?.limit === 1048576);
+
+  const scoped = door(parts), no = await told(scoped.k.snapshot({ type: 'Organ' }));
+  ok('a scope throws before any call: no door ever read it', /scope/.test(no?.message ?? '') && scoped.asked.length === 0);
+}
+
+// ── a reply that only names records is no record: get() must still ask the door ─────────────
+console.log('snapshot() and match() name records, and get() still gives the record');
+{
+  const TYPE = 'https://conceptkernel.org/ontology/v3.11/core#Organ', id = 'ckp://Organ#a';
+  const replies = {
+    affordances: { ok: true, affordances: [] },
+    'instance.snapshot': { ok: true, count: 1, instances: [{ id, type: TYPE }] },
+    'concept.match': { ok: true, candidates: [{ id, label: 'a', rank: 0 }] },
+    'instance.query': { ok: true, rows: [{ id, body: { '@type': TYPE, title: 'the record' } }] },
+    'instance.get': { ok: true, instance: { id, type: TYPE, body: { '@type': TYPE, title: 'the record' } } },
+  };
+  for (const [name, look, asks] of [['snapshot()', (k) => k.snapshot(), true], ['match()', (k) => k.match('a'), true], ['CONTROL — query() holds the record, so get() need not ask:', (k) => k.query(TYPE), false]]) {
+    const calls = [], k = await CK.activate('T', { transport: { dispatch: async (v) => { calls.push(v); return structuredClone(replies[v]); } } });
+    const rows = await look(k); calls.length = 0;
+    ok(`${name} hands its rows on`, rows.length === 1 && (rows[0].id ?? rows[0]['@id']) === id);
+    const got = await k.get(id);
+    ok(`${name} get() gives the record`, got?.title === 'the record' && calls.includes('instance.get') === asks);
+  }
+}
+
 // ── v1.6.3 R12 (E-5, pgCK 0.4.102): get() never swallows a verdict ─────────────────────────
 console.log('v1.6.3 R12 — get(): a refusal THROWS; an honest miss stays null; cache short-circuits');
 {

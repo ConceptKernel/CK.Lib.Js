@@ -40,10 +40,13 @@ console.log("R0.4 — activate's own options are not the transport's");
     return CK.activate('k', { wssEndpoint: 'wss://x/wss', tokenProvider: async () => 'x', ...opts }).then((k) => ({ k }), (err) => ({ err }));
   };
 
+  // A snapshot names every record of the door ({id, type}) and holds none, so a start has no use for it.
   const plain = await activate({});
-  ok('CONTROL — by default activate asks for the snapshot', !plain.err && verbs.includes('instance.snapshot'));
+  ok('a start asks for the affordances and for nothing else', !plain.err && JSON.stringify(verbs) === '["affordances"]');
   const dry = await activate({ hydrate: false });
-  ok('hydrate: false is accepted and skips the snapshot', !dry.err && !verbs.includes('instance.snapshot'));
+  ok('hydrate: false is accepted, a start is like that anyway', !dry.err && JSON.stringify(verbs) === '["affordances"]');
+  const wet = await activate({ hydrate: true });
+  ok('hydrate: true cannot be done and throws before any call, named', /hydrate/.test(String(wet.err?.message)) && verbs.length === 0);
 
   answer = () => new Promise(() => {});                                // a door that never answers
   const t0 = Date.now(), quick = await activate({ discoveryTimeout: 20 });
